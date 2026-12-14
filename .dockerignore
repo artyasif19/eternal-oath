@@ -1,0 +1,7 @@
+node_modules
+dist
+.asset_cache
+server/bin
+server/data/*.json
+server/data/*.log
+.git
