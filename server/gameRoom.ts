@@ -2,6 +2,7 @@ import { Server } from 'socket.io';
 import {
   AnimState,
   ArmorId,
+  BootsId,
   BossState,
   CharacterAppearance,
   ChestState,
@@ -10,25 +11,35 @@ import {
   CoopDoorState,
   EmoteType,
   EnemyState,
+  GlovesId,
+  HelmetId,
   PlayerMoveInput,
   PlayerState,
   PlayerStats,
   ProjectileState,
   RoomSnapshot,
+  ShieldId,
   ShrineState,
+  TimePhase,
   TrapState,
   Vec3,
   WeaponId,
+  WeatherType,
+  WorldEnvironmentState,
   WorldEventPacket
 } from '../shared/types.js';
 import {
   ARMORS,
+  BOOTS,
   BOSS_DEFS,
   CLASSES,
   computeMaxHp,
   computeMaxMana,
   computeMaxStamina,
   ENEMY_DEFS,
+  GLOVES,
+  HELMETS,
+  SHIELDS,
   WEAPONS
 } from '../shared/gameData.js';
 import {
@@ -89,6 +100,13 @@ export class GameRoom {
   public traps: TrapState[] = [];
   public projectiles: ProjectileState[] = [];
   public sharedLastShrineId = 'shrine_awakening';
+  public environment: WorldEnvironmentState = {
+    timeOfDay: 0.42, // Morning-afternoon bright start -> sunset -> starry night -> sunrise
+    phase: 'morning',
+    weather: 'sunny',
+    weatherTimer: 65,
+    lightningFlash: 0
+  };
 
   private socketToPlayer: Map<string, SocketBinding> = new Map();
   private tickHandle: NodeJS.Timeout | null = null;
@@ -104,6 +122,16 @@ export class GameRoom {
       this.createdAt = saved.createdAt;
       this.players = saved.players.map((p) => ({
         ...p,
+        gold: p.gold ?? 0,
+        equippedShield: p.equippedShield || ('none' as ShieldId),
+        equippedHelmet: p.equippedHelmet || ('none' as HelmetId),
+        equippedGloves: p.equippedGloves || ('leather_gloves' as GlovesId),
+        equippedBoots: p.equippedBoots || ('traveler_boots' as BootsId),
+        unlockedShields: p.unlockedShields || (['none', 'wooden_shield'] as ShieldId[]),
+        unlockedHelmets: p.unlockedHelmets || (['none'] as HelmetId[]),
+        unlockedGloves: p.unlockedGloves || (['leather_gloves'] as GlovesId[]),
+        unlockedBoots: p.unlockedBoots || (['traveler_boots'] as BootsId[]),
+        blockStartedAt: p.blockStartedAt || 0,
         connected: false,
         velY: 0
       }));
@@ -262,6 +290,19 @@ export class GameRoom {
       unlockedArmors.push(appearance.armorPreset);
     }
 
+    const startWeapon: WeaponId =
+      appearance.startingWeapon && WEAPONS[appearance.startingWeapon]
+        ? appearance.startingWeapon
+        : cls.startingWeapon;
+    const startShield: ShieldId =
+      appearance.startingShield && SHIELDS[appearance.startingShield]
+        ? appearance.startingShield
+        : cls.startingShield;
+    const unlockedWeapons: WeaponId[] = [cls.startingWeapon];
+    if (!unlockedWeapons.includes(startWeapon)) unlockedWeapons.push(startWeapon);
+    const unlockedShields: ShieldId[] = ['none', 'wooden_shield'];
+    if (!unlockedShields.includes(startShield)) unlockedShields.push(startShield);
+
     return {
       id: uid('p'),
       playerToken,
@@ -285,16 +326,26 @@ export class GameRoom {
       xp: 0,
       xpToNext: 120,
       skillPoints: 0,
+      gold: 25,
       stats,
-      equippedWeapon: cls.startingWeapon,
+      equippedWeapon: startWeapon,
+      equippedShield: startShield,
+      equippedHelmet: 'none',
       equippedArmor: appearance.armorPreset,
-      unlockedWeapons: [cls.startingWeapon],
+      equippedGloves: 'leather_gloves',
+      equippedBoots: 'traveler_boots',
+      unlockedWeapons,
+      unlockedShields,
+      unlockedHelmets: ['none', 'iron_helm'],
       unlockedArmors,
-      weaponUpgrades: { [cls.startingWeapon]: 0 },
+      unlockedGloves: ['leather_gloves'],
+      unlockedBoots: ['traveler_boots'],
+      weaponUpgrades: { [startWeapon]: 0 },
       potions: 4,
       maxPotions: 4,
       emberShards: 1,
       blocking: false,
+      blockStartedAt: 0,
       iFrames: 0,
       specialCooldown: 0,
       eternalBondTimer: 0,
@@ -368,8 +419,21 @@ export class GameRoom {
       return;
     }
 
+    if (action === 'cycle_weapon') {
+      if (p.unlockedWeapons.length > 1) {
+        const idx = p.unlockedWeapons.indexOf(p.equippedWeapon);
+        p.equippedWeapon = p.unlockedWeapons[(idx + 1) % p.unlockedWeapons.length];
+        this.emitEvent({
+          kind: 'toast',
+          targetId: p.id,
+          message: `Equipped ${WEAPONS[p.equippedWeapon].name}`
+        });
+      }
+      return;
+    }
+
     // Cannot interrupt an active attack or hitstun unless dodging out of recovery
-    const lockedStates: AnimState[] = ['attack1', 'attack2', 'attack3', 'heavy', 'special', 'dodge', 'hit'];
+    const lockedStates: AnimState[] = ['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special', 'dodge', 'hit'];
     if (lockedStates.includes(p.animState) && p.animTimer > 0.14) {
       return;
     }
@@ -422,13 +486,18 @@ export class GameRoom {
       return;
     }
 
-    if (action === 'heavy_attack') {
-      if (p.stamina < weapon.heavyStamina) return;
-      p.stamina -= weapon.heavyStamina;
+    if (action === 'heavy_attack' || action === 'charged_attack') {
+      const isCharged = action === 'charged_attack';
+      const stamCost = isCharged ? Math.round(weapon.heavyStamina * 1.25) : weapon.heavyStamina;
+      if (p.stamina < stamCost) return;
+      p.stamina -= stamCost;
       p.blocking = false;
       p.comboStep = 0;
-      p.animState = weapon.isRanged ? 'cast' : 'heavy';
-      p.animTimer = weapon.heavyDuration;
+      p.animState = weapon.isRanged ? 'cast' : isCharged ? 'charged' : 'heavy';
+      p.animTimer = isCharged ? weapon.heavyDuration * 1.18 : weapon.heavyDuration;
+
+      const mult = isCharged ? weapon.chargedMultiplier : weapon.heavyMultiplier;
+      const stagMult = isCharged ? 2.4 : 1.75;
 
       if (!weapon.isRanged) {
         p.pos.x += Math.sin(p.yaw) * 0.9;
@@ -436,16 +505,17 @@ export class GameRoom {
         resolveWorldCollisions(p.pos, 0.55, this.coopDoors);
         this.performMeleeHit(
           p,
-          weapon.heavyMultiplier,
-          weapon.staggerDamage * 1.75,
-          weapon.range + 0.5,
-          weapon.arcRadians + 0.4
+          mult,
+          weapon.staggerDamage * stagMult,
+          weapon.range + (isCharged ? 0.85 : 0.45),
+          weapon.arcRadians + (isCharged ? 0.5 : 0.25),
+          weapon.knockback * (isCharged ? 1.55 : 1.15)
         );
-        if (p.equippedWeapon === 'moonlit_blade') {
-          this.spawnPlayerProjectile(p, 'lunar_arc', this.computeWeaponDamage(p, 1.15));
+        if (p.equippedWeapon === 'moonlit_blade' || p.equippedWeapon === 'katana') {
+          this.spawnPlayerProjectile(p, 'lunar_arc', this.computeWeaponDamage(p, isCharged ? 1.45 : 1.1));
         }
       } else {
-        this.spawnPlayerProjectile(p, 'astral_comet', this.computeWeaponDamage(p, weapon.heavyMultiplier));
+        this.spawnPlayerProjectile(p, 'astral_comet', this.computeWeaponDamage(p, mult));
       }
       return;
     }
@@ -541,26 +611,29 @@ export class GameRoom {
     dmgMult: number,
     staggerAmount: number,
     range: number,
-    arc: number
+    arc: number,
+    knockbackScale?: number
   ) {
     const baseDmg = this.computeWeaponDamage(p, dmgMult);
+    const kb = knockbackScale ?? WEAPONS[p.equippedWeapon].knockback;
 
     for (const e of this.enemies) {
-      if (e.state === 'dead') continue;
+      if (e.state === 'dead' || e.invisibleTimer > 0.25) continue;
       const d = dist2D(p.pos, e.pos);
       if (d > range) continue;
       const toEnemy = Math.atan2(e.pos.x - p.pos.x, e.pos.z - p.pos.z);
-      if (angleDiff(p.yaw, toEnemy) <= arc / 2 || d < 1.35) {
-        this.damageEnemy(p, e, baseDmg, staggerAmount);
+      // Accurate directional cone validation (only close point-blank <0.9m counts as body-contact)
+      if (angleDiff(p.yaw, toEnemy) <= arc / 2 || d < 0.9) {
+        this.damageEnemy(p, e, baseDmg, staggerAmount, kb);
       }
     }
 
     for (const b of this.bosses) {
       if (b.defeated || b.state === 'dormant' || b.state === 'dead') continue;
       const d = dist2D(p.pos, b.pos);
-      if (d > range + 1.4) continue;
+      if (d > range + 1.35) continue;
       const toBoss = Math.atan2(b.pos.x - p.pos.x, b.pos.z - p.pos.z);
-      if (angleDiff(p.yaw, toBoss) <= arc / 2 || d < 2.2) {
+      if (angleDiff(p.yaw, toBoss) <= arc / 2 || d < 1.8) {
         this.damageBoss(p, b, baseDmg, staggerAmount);
       }
     }
@@ -586,11 +659,27 @@ export class GameRoom {
     });
   }
 
-  private damageEnemy(attacker: PlayerState, e: EnemyState, dmg: number, staggerDmg: number) {
+  private damageEnemy(attacker: PlayerState, e: EnemyState, dmg: number, staggerDmg: number, knockback = 2.0) {
     let finalDmg = dmg;
     let isCrit = false;
+
+    // Orc shield/guard block mitigation from front unless heavy/charged stagger breaks guard
+    if (e.blocking && e.state !== 'staggered') {
+      const toAttacker = Math.atan2(attacker.pos.x - e.pos.x, attacker.pos.z - e.pos.z);
+      if (angleDiff(e.yaw, toAttacker) < 1.25) {
+        finalDmg = Math.max(4, Math.round(dmg * 0.35));
+        this.emitEvent({ kind: 'parry_spark', pos: e.pos });
+        if (staggerDmg >= 35) {
+          e.blocking = false;
+          e.state = 'staggered';
+          e.stateTimer = 2.0;
+          this.emitEvent({ kind: 'critical_hit', pos: e.pos, message: 'GUARD BROKEN!' });
+        }
+      }
+    }
+
     if (e.state === 'staggered') {
-      finalDmg = Math.round(dmg * 1.85);
+      finalDmg = Math.round(finalDmg * 1.85);
       isCrit = true;
       e.stagger = 0;
       e.state = 'recover';
@@ -607,6 +696,16 @@ export class GameRoom {
 
     e.hp = Math.max(0, e.hp - finalDmg);
     e.targetPlayerId = attacker.id;
+    e.invisibleTimer = 0;
+
+    // Knockback away from attacker
+    const kbAngle = Math.atan2(e.pos.x - attacker.pos.x, e.pos.z - attacker.pos.z);
+    const kbForce = e.type === 'troll' ? knockback * 0.3 : knockback * 0.65;
+    e.pos.x += Math.sin(kbAngle) * kbForce;
+    e.pos.z += Math.cos(kbAngle) * kbForce;
+    if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+    e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
+
     this.emitEvent({
       kind: 'damage_number',
       pos: { x: e.pos.x, y: e.pos.y + 1.6, z: e.pos.z },
@@ -619,13 +718,14 @@ export class GameRoom {
       e.respawnTimer = 85;
       const def = ENEMY_DEFS[e.type];
       this.grantTeamXp(def.xpReward);
-      if (Math.random() < 0.25) {
+      for (const pl of this.players) {
+        if (pl.connected && !pl.dead) pl.gold += def.goldReward;
+      }
+      if (Math.random() < 0.3) {
         for (const pl of this.players) {
-          if (pl.connected && !pl.dead) {
-            pl.emberShards += 1;
-          }
+          if (pl.connected && !pl.dead) pl.emberShards += 1;
         }
-        this.emitEvent({ kind: 'loot_found', pos: e.pos, message: '+1 Ember Shard dropped!' });
+        this.emitEvent({ kind: 'loot_found', pos: e.pos, rarity: 'uncommon', message: `+1 Ember Shard & +${def.goldReward} Gold` });
       }
     }
   }
@@ -784,17 +884,31 @@ export class GameRoom {
       }
     }
 
-    // 3. Treasure Chests
+    // 3. Treasure Chests & Crates
     for (const chest of this.chests) {
       if (!chest.opened && dist2D(p.pos, chest.pos) < 3.5) {
         chest.opened = true;
+        const goldGain = chest.goldBonus || 25;
         for (const pl of this.players) {
+          pl.gold += goldGain;
           if (chest.rewardType === 'weapon') {
             const w = chest.rewardId as WeaponId;
             if (!pl.unlockedWeapons.includes(w)) pl.unlockedWeapons.push(w);
+          } else if (chest.rewardType === 'shield') {
+            const sh = chest.rewardId as ShieldId;
+            if (!pl.unlockedShields.includes(sh)) pl.unlockedShields.push(sh);
+          } else if (chest.rewardType === 'helmet') {
+            const h = chest.rewardId as HelmetId;
+            if (!pl.unlockedHelmets.includes(h)) pl.unlockedHelmets.push(h);
           } else if (chest.rewardType === 'armor') {
             const a = chest.rewardId as ArmorId;
             if (!pl.unlockedArmors.includes(a)) pl.unlockedArmors.push(a);
+          } else if (chest.rewardType === 'gloves') {
+            const g = chest.rewardId as GlovesId;
+            if (!pl.unlockedGloves.includes(g)) pl.unlockedGloves.push(g);
+          } else if (chest.rewardType === 'boots') {
+            const b = chest.rewardId as BootsId;
+            if (!pl.unlockedBoots.includes(b)) pl.unlockedBoots.push(b);
           } else if (chest.rewardType === 'potion_upgrade') {
             pl.maxPotions += 1;
             pl.potions = pl.maxPotions;
@@ -805,8 +919,9 @@ export class GameRoom {
         this.emitEvent({
           kind: 'loot_found',
           pos: chest.pos,
-          title: 'TREASURE DISCOVERED',
-          message: `Shared Loot Unlocked: ${chest.rewardLabel}`
+          rarity: chest.rarity,
+          title: `${chest.rarity.toUpperCase()} ${chest.kind === 'crate' ? 'CRATE' : 'TREASURE'}`,
+          message: `${chest.rewardLabel} (+${goldGain} Gold)`
         });
         this.saveState();
         return;
@@ -864,13 +979,25 @@ export class GameRoom {
     p.animTimer = emote === 'sit' ? 4.5 : 1.8;
   }
 
-  public handleEquipItem(socketId: string, kind: 'weapon' | 'armor', itemId: string) {
+  public handleEquipItem(
+    socketId: string,
+    kind: 'weapon' | 'shield' | 'helmet' | 'armor' | 'gloves' | 'boots',
+    itemId: string
+  ) {
     const p = this.getPlayerBySocket(socketId);
     if (!p) return;
     if (kind === 'weapon' && p.unlockedWeapons.includes(itemId as WeaponId)) {
       p.equippedWeapon = itemId as WeaponId;
+    } else if (kind === 'shield' && p.unlockedShields.includes(itemId as ShieldId)) {
+      p.equippedShield = itemId as ShieldId;
+    } else if (kind === 'helmet' && p.unlockedHelmets.includes(itemId as HelmetId)) {
+      p.equippedHelmet = itemId as HelmetId;
     } else if (kind === 'armor' && p.unlockedArmors.includes(itemId as ArmorId)) {
       p.equippedArmor = itemId as ArmorId;
+    } else if (kind === 'gloves' && p.unlockedGloves.includes(itemId as GlovesId)) {
+      p.equippedGloves = itemId as GlovesId;
+    } else if (kind === 'boots' && p.unlockedBoots.includes(itemId as BootsId)) {
+      p.equippedBoots = itemId as BootsId;
     }
     this.saveState();
   }
@@ -910,6 +1037,7 @@ export class GameRoom {
     this.lastTickTime = now;
     this.tickCounter += 1;
 
+    this.updateEnvironment(dt);
     this.updatePlayers(dt);
     this.updateCoopDoors();
     this.updateTraps(dt);
@@ -920,6 +1048,7 @@ export class GameRoom {
     const snapshot: RoomSnapshot = {
       roomCode: this.roomCode,
       serverTime: now,
+      environment: this.environment,
       players: this.players,
       enemies: this.enemies,
       bosses: this.bosses,
@@ -931,6 +1060,40 @@ export class GameRoom {
       projectiles: this.projectiles
     };
     this.io.to(this.roomCode).emit('room_snapshot', snapshot);
+  }
+
+  private updateEnvironment(dt: number) {
+    // Full day/night cycle every ~6.5 minutes
+    this.environment.timeOfDay = (this.environment.timeOfDay + dt / 390) % 1;
+    const t = this.environment.timeOfDay;
+    let phase: TimePhase = 'night';
+    if (t >= 0.2 && t < 0.3) phase = 'sunrise';
+    else if (t >= 0.3 && t < 0.48) phase = 'morning';
+    else if (t >= 0.48 && t < 0.7) phase = 'afternoon';
+    else if (t >= 0.7 && t < 0.82) phase = 'sunset';
+    this.environment.phase = phase;
+
+    this.environment.weatherTimer -= dt;
+    if (this.environment.weatherTimer <= 0) {
+      const weathers: WeatherType[] = [
+        'sunny',
+        'cloudy',
+        'overcast',
+        'light_rain',
+        'heavy_rain',
+        'fog',
+        'thunderstorm'
+      ];
+      const next = weathers[Math.floor(Math.random() * weathers.length)];
+      this.environment.weather = next;
+      this.environment.weatherTimer = 50 + Math.random() * 45;
+    }
+
+    if (this.environment.lightningFlash > 0) {
+      this.environment.lightningFlash = Math.max(0, this.environment.lightningFlash - dt * 3.5);
+    } else if (this.environment.weather === 'thunderstorm' && Math.random() < dt * 0.14) {
+      this.environment.lightningFlash = 1.0;
+    }
   }
 
   private updatePlayers(dt: number) {
@@ -998,12 +1161,16 @@ export class GameRoom {
         }
       }
 
-      const canMove = !['attack1', 'attack2', 'attack3', 'heavy', 'special', 'dodge', 'hit'].includes(
+      const canMove = !['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special', 'dodge', 'hit', 'parry'].includes(
         p.animState
       );
 
       if (input && canMove) {
-        p.blocking = input.blocking && p.stamina > 2;
+        const wantBlock = input.blocking && p.stamina > 2;
+        if (wantBlock && !p.blocking) {
+          p.blockStartedAt = Date.now();
+        }
+        p.blocking = wantBlock;
         const mag = Math.hypot(input.moveX, input.moveZ);
         const groundY = getTerrainHeight(p.pos.x, p.pos.z);
         const onGround = p.pos.y <= groundY + 0.08;
@@ -1013,6 +1180,10 @@ export class GameRoom {
           p.stamina -= 10;
           p.animState = 'jump';
           p.animTimer = 0.45;
+        }
+
+        if (!onGround && p.velY < -1.5 && p.animTimer <= 0.05) {
+          p.animState = 'fall';
         }
 
         if (mag > 0.08) {
@@ -1097,20 +1268,39 @@ export class GameRoom {
     }
   }
 
-  private applyDamageToPlayer(p: PlayerState, rawDamage: number, attackerPos?: Vec3) {
+  private applyDamageToPlayer(p: PlayerState, rawDamage: number, attackerPos?: Vec3, attackerEnemy?: EnemyState) {
     if (p.dead || p.downed || p.iFrames > 0) return;
 
-    // Check block facing attacker
+    // Check parry & shield block facing attacker
     let dmg = rawDamage;
-    if (p.blocking && p.stamina > 8) {
+    if (p.blocking && p.stamina > 6) {
       let blocked = true;
       if (attackerPos) {
         const toAttacker = Math.atan2(attackerPos.x - p.pos.x, attackerPos.z - p.pos.z);
-        blocked = angleDiff(p.yaw, toAttacker) < 1.35;
+        blocked = angleDiff(p.yaw, toAttacker) < 1.4;
       }
       if (blocked) {
-        p.stamina = Math.max(0, p.stamina - 14);
-        dmg = Math.max(2, Math.round(rawDamage * 0.24));
+        const shieldDef = SHIELDS[p.equippedShield] || SHIELDS.none;
+        const heldSec = (Date.now() - p.blockStartedAt) / 1000;
+        if (heldSec <= shieldDef.parryWindowSec) {
+          // TIMED PARRY!
+          p.animState = 'parry';
+          p.animTimer = 0.25;
+          p.iFrames = 0.35;
+          this.emitEvent({
+            kind: 'parry_spark',
+            pos: { x: p.pos.x, y: p.pos.y + 1.25, z: p.pos.z },
+            title: 'PARRIED!'
+          });
+          if (attackerEnemy) {
+            attackerEnemy.state = 'staggered';
+            attackerEnemy.stateTimer = 2.6;
+            attackerEnemy.stagger = attackerEnemy.maxStagger;
+          }
+          return;
+        }
+        p.stamina = Math.max(0, p.stamina - shieldDef.staminaDrain);
+        dmg = Math.max(1, Math.round(rawDamage * (1 - shieldDef.blockMitigation)));
         this.emitEvent({
           kind: 'parry_spark',
           pos: { x: p.pos.x, y: p.pos.y + 1.2, z: p.pos.z }
@@ -1118,8 +1308,12 @@ export class GameRoom {
       }
     }
 
-    const armorDef = ARMORS[p.equippedArmor]?.defense ?? 10;
-    dmg = Math.max(3, Math.round(dmg * (100 / (100 + armorDef * 2.2))));
+    const armorDef =
+      (ARMORS[p.equippedArmor]?.defense ?? 10) +
+      (HELMETS[p.equippedHelmet]?.defense ?? 0) +
+      (GLOVES[p.equippedGloves]?.defense ?? 0) +
+      (BOOTS[p.equippedBoots]?.defense ?? 0);
+    dmg = Math.max(2, Math.round(dmg * (100 / (100 + armorDef * 2.1))));
 
     if (p.shieldHp > 0) {
       const absorbed = Math.min(p.shieldHp, dmg);
@@ -1216,6 +1410,8 @@ export class GameRoom {
           e.hp = def.maxHp;
           e.stagger = 0;
           e.state = 'patrol';
+          e.invisibleTimer = 0;
+          e.blocking = false;
           e.pos = { ...e.spawnPos };
         }
         continue;
@@ -1223,11 +1419,14 @@ export class GameRoom {
 
       const def = ENEMY_DEFS[e.type];
       if (e.stateTimer > 0) e.stateTimer = Math.max(0, e.stateTimer - dt);
+      if (e.invisibleTimer > 0) e.invisibleTimer = Math.max(0, e.invisibleTimer - dt);
 
       if (e.state === 'staggered') {
+        e.blocking = false;
         if (e.stateTimer <= 0) {
           e.stagger = 0;
-          e.state = 'chase';
+          e.state = e.hp < e.maxHp * 0.22 && (e.type === 'ghost' || e.type === 'shadow_wolf') ? 'retreat' : 'chase';
+          e.stateTimer = 1.6;
         }
         continue;
       }
@@ -1248,73 +1447,178 @@ export class GameRoom {
         }
       }
 
+      if (e.state === 'idle') {
+        if (nearest && nearestDist < def.aggroRadius) {
+          e.targetPlayerId = nearest.id;
+          e.state = 'detect';
+          e.stateTimer = 0.45;
+        } else if (e.stateTimer <= 0) {
+          e.state = 'patrol';
+          e.stateTimer = 2.5 + Math.random() * 2.0;
+        }
+        continue;
+      }
+
       if (e.state === 'patrol') {
         if (nearest && nearestDist < def.aggroRadius) {
           e.targetPlayerId = nearest.id;
-          e.state = 'chase';
+          e.state = 'detect';
+          e.stateTimer = 0.45;
         } else {
-          // Gentle patrol wander near spawn
           const distHome = dist2D(e.pos, e.spawnPos);
           if (e.stateTimer <= 0) {
+            if (Math.random() < 0.3) {
+              e.state = 'idle';
+              e.stateTimer = 1.8;
+              continue;
+            }
             e.yaw = distHome > 5
               ? Math.atan2(e.spawnPos.x - e.pos.x, e.spawnPos.z - e.pos.z)
               : e.yaw + (Math.random() - 0.5) * 2.4;
-            e.stateTimer = 2.0 + Math.random() * 2.0;
+            e.stateTimer = 2.2 + Math.random() * 2.0;
           }
           e.pos.x += Math.sin(e.yaw) * (def.speed * 0.35) * dt;
           e.pos.z += Math.cos(e.yaw) * (def.speed * 0.35) * dt;
-          resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+          if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
           e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
         }
         continue;
       }
 
-      if (!nearest || dist2D(e.pos, e.spawnPos) > 34) {
+      if (!nearest || dist2D(e.pos, e.spawnPos) > 36) {
         e.state = 'patrol';
         e.targetPlayerId = null;
+        e.blocking = false;
         continue;
       }
 
       e.targetPlayerId = nearest.id;
       const toTarget = Math.atan2(nearest.pos.x - e.pos.x, nearest.pos.z - e.pos.z);
 
+      if (e.state === 'detect') {
+        e.yaw = toTarget;
+        if (e.stateTimer <= 0) {
+          e.state = 'chase';
+        }
+        continue;
+      }
+
+      if (e.state === 'retreat') {
+        e.yaw = toTarget + Math.PI;
+        e.pos.x += Math.sin(e.yaw) * def.speed * 0.9 * dt;
+        e.pos.z += Math.cos(e.yaw) * def.speed * 0.9 * dt;
+        if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+        e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
+        if (e.stateTimer <= 0) e.state = 'chase';
+        continue;
+      }
+
       if (e.state === 'chase') {
         e.yaw = toTarget;
-        if (nearestDist <= def.attackRange) {
+
+        // Soul Wraith teleportation blink when distant
+        if (e.type === 'soul_wraith' && nearestDist > 9 && Math.random() < dt * 0.55) {
+          const ang = nearest.yaw + Math.PI * (0.6 + Math.random() * 0.8);
+          e.pos.x = nearest.pos.x + Math.sin(ang) * 4.2;
+          e.pos.z = nearest.pos.z + Math.cos(ang) * 4.2;
+          resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+          e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
+        }
+
+        // Ghost temporary invisibility while stalking
+        if (e.type === 'ghost' && nearestDist > 4.5 && e.invisibleTimer <= 0 && Math.random() < dt * 0.4) {
+          e.invisibleTimer = 2.0;
+        }
+
+        // Orc raises shield/axe guard while approaching
+        e.blocking = e.type === 'orc' && nearestDist > 3.2 && nearestDist < 8.0;
+
+        // Troll medium-range boulder throw
+        if (e.type === 'troll' && nearestDist > 5.2 && nearestDist < 13 && Math.random() < dt * 0.7) {
           e.state = 'windup';
-          e.stateTimer = e.attackKind === 'ranged' ? 0.65 : 0.48;
+          e.attackVariant = 2; // Boulder throw
+          e.stateTimer = 0.75;
+          continue;
+        }
+
+        if (nearestDist <= def.attackRange) {
+          e.blocking = false;
+          e.state = 'windup';
+          e.attackVariant = Math.random() > 0.55 ? 1 : 0;
+          e.stateTimer = e.attackKind === 'ranged' ? 0.65 : e.type === 'troll' ? 0.72 : 0.48;
         } else {
           e.pos.x += Math.sin(e.yaw) * def.speed * dt;
           e.pos.z += Math.cos(e.yaw) * def.speed * dt;
-          resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+          if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
           e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
         }
       } else if (e.state === 'windup') {
         e.yaw = toTarget;
         if (e.stateTimer <= 0) {
           e.state = 'attack';
-          e.stateTimer = 0.28;
-          if (e.attackKind === 'ranged') {
+          e.stateTimer = 0.32;
+          e.invisibleTimer = 0;
+
+          // Ranged enemies & special projectile variants
+          if (e.type === 'troll' && e.attackVariant === 2) {
             this.projectiles.push({
               id: uid('eproj'),
               ownerId: e.id,
               isEnemy: true,
-              kind: 'venom_spit',
-              pos: { x: e.pos.x, y: e.pos.y + 1.1, z: e.pos.z },
+              kind: 'boulder_throw',
+              pos: { x: e.pos.x, y: e.pos.y + 2.0, z: e.pos.z },
               vel: { x: Math.sin(e.yaw) * 14, y: 0, z: Math.cos(e.yaw) * 14 },
-              radius: 0.65,
+              radius: 0.95,
               damage: def.damage,
-              ttl: 2.0
+              ttl: 1.8
             });
-          } else {
-            if (e.attackKind === 'lunge') {
-              e.pos.x += Math.sin(e.yaw) * 1.8;
-              e.pos.z += Math.cos(e.yaw) * 1.8;
+          } else if (
+            (e.type === 'soul_wraith' && e.attackVariant === 0) ||
+            e.type === 'giant_spider' ||
+            (e.type === 'ghost' && e.attackVariant === 1)
+          ) {
+            const pKind =
+              e.type === 'soul_wraith'
+                ? 'soul_bolt'
+                : e.type === 'ghost'
+                ? 'ghost_wisp'
+                : e.attackVariant === 1
+                ? 'web_shot'
+                : 'venom_spit';
+            this.projectiles.push({
+              id: uid('eproj'),
+              ownerId: e.id,
+              isEnemy: true,
+              kind: pKind,
+              pos: { x: e.pos.x, y: e.pos.y + 1.2, z: e.pos.z },
+              vel: { x: Math.sin(e.yaw) * 14.5, y: 0, z: Math.cos(e.yaw) * 14.5 },
+              radius: 0.68,
+              damage: def.damage,
+              ttl: 2.1
+            });
+            if (e.type === 'giant_spider' && e.attackVariant === 1) {
+              // Spider leap attack forward
+              e.pos.x += Math.sin(e.yaw) * 2.4;
+              e.pos.z += Math.cos(e.yaw) * 2.4;
+              resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
               e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
             }
+          } else {
+            if (e.attackKind === 'lunge') {
+              e.pos.x += Math.sin(e.yaw) * 2.1;
+              e.pos.z += Math.cos(e.yaw) * 2.1;
+              if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+              e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
+            }
+            const hitRadius = e.type === 'troll' && e.attackVariant === 1 ? 4.8 : def.attackRange + 0.7;
             for (const p of this.players) {
-              if (p.connected && !p.dead && !p.downed && dist2D(e.pos, p.pos) <= def.attackRange + 0.7) {
-                this.applyDamageToPlayer(p, def.damage, e.pos);
+              if (p.connected && !p.dead && !p.downed && dist2D(e.pos, p.pos) <= hitRadius) {
+                const beforeHp = p.hp;
+                this.applyDamageToPlayer(p, def.damage, e.pos, e);
+                // Soul Wraith life-drain heal
+                if (e.type === 'soul_wraith' && p.hp < beforeHp) {
+                  e.hp = Math.min(e.maxHp, e.hp + 14);
+                }
               }
             }
           }
@@ -1322,7 +1626,7 @@ export class GameRoom {
       } else if (e.state === 'attack') {
         if (e.stateTimer <= 0) {
           e.state = 'recover';
-          e.stateTimer = 0.7;
+          e.stateTimer = e.type === 'troll' ? 0.95 : 0.7;
         }
       } else if (e.state === 'recover') {
         if (e.stateTimer <= 0) {

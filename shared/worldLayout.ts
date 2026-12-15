@@ -102,11 +102,14 @@ export function getTerrainHeight(x: number, z: number): number {
 }
 
 export const WORLD_OBSTACLES: BoxObstacle[] = [
-  // Destroyed Village houses & ruins (Forgotten Kingdom)
+  // Destroyed Village houses, blacksmith, tavern & ruins (Forgotten Kingdom)
   { id: 'vil_h1', x: -24, z: 22, halfW: 3.4, halfD: 3.0, height: 4.5, kind: 'house', region: 'forgotten_kingdom' },
   { id: 'vil_h2', x: -32, z: 10, halfW: 3.2, halfD: 3.5, height: 4.2, kind: 'house', region: 'forgotten_kingdom' },
-  { id: 'vil_h3', x: -16, z: 4, halfW: 2.8, halfD: 2.6, height: 3.6, kind: 'house', region: 'forgotten_kingdom' },
+  { id: 'vil_h3', x: -16, z: 2, halfW: 2.8, halfD: 2.6, height: 3.6, kind: 'house', region: 'forgotten_kingdom' },
   { id: 'vil_h4', x: 24, z: 18, halfW: 3.0, halfD: 3.0, height: 4.0, kind: 'house', region: 'forgotten_kingdom' },
+  { id: 'vil_smith', x: -17, z: 28, halfW: 3.2, halfD: 2.8, height: 4.0, kind: 'house', region: 'forgotten_kingdom' },
+  { id: 'vil_tavern', x: 20, z: 4, halfW: 3.8, halfD: 3.8, height: 5.2, kind: 'house', region: 'forgotten_kingdom' },
+  { id: 'vil_hall', x: -38, z: 24, halfW: 4.0, halfD: 3.8, height: 5.8, kind: 'house', region: 'forgotten_kingdom' },
 
   // Castle Outer Walls (leaving gap for bridge at x = -5..5 and east/west passages)
   { id: 'cast_w1', x: -18, z: -50, halfW: 11.5, halfD: 1.6, height: 8.5, kind: 'wall', region: 'forgotten_kingdom' },
@@ -230,6 +233,8 @@ export function createInitialShrines(): ShrineState[] {
 export function createInitialChests(): ChestState[] {
   const defs: Array<{
     id: string;
+    kind: ChestState['kind'];
+    rarity: ChestState['rarity'];
     region: RegionId;
     x: number;
     z: number;
@@ -237,66 +242,176 @@ export function createInitialChests(): ChestState[] {
     rewardType: ChestState['rewardType'];
     rewardId: string;
     rewardLabel: string;
+    goldBonus: number;
   }> = [
     {
+      id: 'crate_spawn_blade',
+      kind: 'crate',
+      rarity: 'uncommon',
+      region: 'forgotten_kingdom',
+      x: -11,
+      z: 18,
+      yaw: 0.4,
+      rewardType: 'weapon',
+      rewardId: 'spear',
+      rewardLabel: 'Vanguard Pike',
+      goldBonus: 25
+    },
+    {
+      id: 'crate_village_shield',
+      kind: 'crate',
+      rarity: 'common',
+      region: 'forgotten_kingdom',
+      x: 13,
+      z: 16,
+      yaw: -0.5,
+      rewardType: 'shield',
+      rewardId: 'iron_shield',
+      rewardLabel: 'Reinforced Iron Shield',
+      goldBonus: 20
+    },
+    {
       id: 'chest_village',
+      kind: 'chest',
+      rarity: 'uncommon',
       region: 'forgotten_kingdom',
       x: -28,
       z: 16,
       yaw: 0.6,
       rewardType: 'armor',
       rewardId: 'wanderer',
-      rewardLabel: 'Hollowed Wanderer Garb'
+      rewardLabel: 'Hollowed Wanderer Garb',
+      goldBonus: 40
+    },
+    {
+      id: 'crate_smith_axe',
+      kind: 'crate',
+      rarity: 'rare',
+      region: 'forgotten_kingdom',
+      x: -22,
+      z: 28,
+      yaw: 1.2,
+      rewardType: 'weapon',
+      rewardId: 'war_axe',
+      rewardLabel: 'Crimson War Axe',
+      goldBonus: 55
+    },
+    {
+      id: 'chest_castle_katana',
+      kind: 'chest',
+      rarity: 'rare',
+      region: 'forgotten_kingdom',
+      x: -21,
+      z: -62,
+      yaw: 0.9,
+      rewardType: 'weapon',
+      rewardId: 'katana',
+      rewardLabel: 'Moonveil Katana',
+      goldBonus: 70
+    },
+    {
+      id: 'chest_castle_helm',
+      kind: 'chest',
+      rarity: 'rare',
+      region: 'forgotten_kingdom',
+      x: 20,
+      z: -84,
+      yaw: -0.7,
+      rewardType: 'helmet',
+      rewardId: 'knight_helm',
+      rewardLabel: 'Plumed Knight Visor',
+      goldBonus: 65
     },
     {
       id: 'chest_graveyard',
+      kind: 'chest',
+      rarity: 'rare',
       region: 'forgotten_kingdom',
       x: 36,
       z: -62,
       yaw: -1.1,
       rewardType: 'potion_upgrade',
       rewardId: 'flask_plus',
-      rewardLabel: 'Sacred Crimson Tear (+1 Max Potion)'
+      rewardLabel: 'Sacred Crimson Tear (+1 Max Potion)',
+      goldBonus: 50
     },
     {
       id: 'chest_forest_glade',
+      kind: 'chest',
+      rarity: 'epic',
       region: 'whispering_forest',
       x: 92,
       z: -6,
       yaw: 0.2,
       rewardType: 'weapon',
       rewardId: 'moonlit_blade',
-      rewardLabel: 'Moonlit Oathblade'
+      rewardLabel: 'Moonlit Oathblade',
+      goldBonus: 110
+    },
+    {
+      id: 'crate_forest_shield',
+      kind: 'crate',
+      rarity: 'epic',
+      region: 'whispering_forest',
+      x: 84,
+      z: 36,
+      yaw: 0.5,
+      rewardType: 'shield',
+      rewardId: 'tower_shield',
+      rewardLabel: 'Aegis Heavy Tower Shield',
+      goldBonus: 95
     },
     {
       id: 'chest_forest_armor',
+      kind: 'chest',
+      rarity: 'rare',
       region: 'whispering_forest',
       x: 132,
       z: 66,
       yaw: -2.2,
       rewardType: 'armor',
       rewardId: 'shadow_silk',
-      rewardLabel: 'Whispering Shroud'
+      rewardLabel: 'Whispering Shroud',
+      goldBonus: 90
     },
     {
       id: 'chest_ruins_staff',
+      kind: 'chest',
+      rarity: 'epic',
       region: 'sunken_ruins',
       x: -80,
       z: -98,
       yaw: 0.9,
       rewardType: 'weapon',
       rewardId: 'sunfire_staff',
-      rewardLabel: 'Cinderflame Rod'
+      rewardLabel: 'Cinderflame Rod',
+      goldBonus: 130
     },
     {
       id: 'chest_ruins_halberd',
+      kind: 'chest',
+      rarity: 'legendary',
       region: 'sunken_ruins',
       x: -115,
       z: -70,
       yaw: -0.7,
       rewardType: 'weapon',
       rewardId: 'abyssal_halberd',
-      rewardLabel: 'Abyssal Halberd'
+      rewardLabel: 'Abyssal Halberd',
+      goldBonus: 180
+    },
+    {
+      id: 'chest_ruins_crown',
+      kind: 'chest',
+      rarity: 'legendary',
+      region: 'sunken_ruins',
+      x: -129,
+      z: -124,
+      yaw: 0.3,
+      rewardType: 'helmet',
+      rewardId: 'royal_crown',
+      rewardLabel: 'Crown of the Eternal Oath',
+      goldBonus: 250
     }
   ];
 
@@ -405,24 +520,30 @@ export function createInitialTraps(): TrapState[] {
 
 export function createInitialEnemies(): EnemyState[] {
   const spawns: Array<{ id: string; type: EnemyType; region: RegionId; x: number; z: number }> = [
-    // Forgotten Kingdom
+    // Forgotten Kingdom (Village, Bridge, Castle, Graveyard)
     { id: 'e_sol_1', type: 'corrupted_soldier', region: 'forgotten_kingdom', x: -18, z: 14 },
-    { id: 'e_sol_2', type: 'corrupted_soldier', region: 'forgotten_kingdom', x: 16, z: 6 },
-    { id: 'e_sol_3', type: 'corrupted_soldier', region: 'forgotten_kingdom', x: -6, z: -10 },
-    { id: 'e_skel_1', type: 'skeleton_warrior', region: 'forgotten_kingdom', x: 28, z: -56 },
+    { id: 'e_orc_1', type: 'orc', region: 'forgotten_kingdom', x: -24, z: -2 },
+    { id: 'e_orc_2', type: 'orc', region: 'forgotten_kingdom', x: 18, z: -6 },
+    { id: 'e_troll_1', type: 'troll', region: 'forgotten_kingdom', x: -12, z: -48 },
+    { id: 'e_ghost_1', type: 'ghost', region: 'forgotten_kingdom', x: 30, z: -52 },
+    { id: 'e_skel_1', type: 'skeleton_warrior', region: 'forgotten_kingdom', x: 28, z: -58 },
     { id: 'e_skel_2', type: 'skeleton_warrior', region: 'forgotten_kingdom', x: 35, z: -66 },
     { id: 'e_knight_1', type: 'cursed_knight', region: 'forgotten_kingdom', x: 0, z: -64 },
     { id: 'e_knight_2', type: 'cursed_knight', region: 'forgotten_kingdom', x: 12, z: -78 },
 
-    // Whispering Forest
+    // Whispering Forest (Spiders, Wolves, Orcs, Trolls, Wraiths, Forest Monsters)
     { id: 'e_wolf_1', type: 'shadow_wolf', region: 'whispering_forest', x: 70, z: -4 },
     { id: 'e_wolf_2', type: 'shadow_wolf', region: 'whispering_forest', x: 86, z: 16 },
     { id: 'e_spider_1', type: 'giant_spider', region: 'whispering_forest', x: 94, z: 2 },
     { id: 'e_spider_2', type: 'giant_spider', region: 'whispering_forest', x: 118, z: 22 },
+    { id: 'e_troll_2', type: 'troll', region: 'whispering_forest', x: 106, z: 10 },
+    { id: 'e_wraith_1', type: 'soul_wraith', region: 'whispering_forest', x: 92, z: 42 },
     { id: 'e_ent_1', type: 'forest_monster', region: 'whispering_forest', x: 100, z: 40 },
     { id: 'e_ent_2', type: 'forest_monster', region: 'whispering_forest', x: 126, z: 54 },
 
-    // Sunken Ruins
+    // Sunken Ruins (Wraiths, Ghosts, Skeletons, Knights, Spiders)
+    { id: 'e_ghost_2', type: 'ghost', region: 'sunken_ruins', x: -66, z: -64 },
+    { id: 'e_wraith_2', type: 'soul_wraith', region: 'sunken_ruins', x: -82, z: -88 },
     { id: 'e_skel_3', type: 'skeleton_warrior', region: 'sunken_ruins', x: -68, z: -74 },
     { id: 'e_skel_4', type: 'skeleton_warrior', region: 'sunken_ruins', x: -78, z: -90 },
     { id: 'e_knight_3', type: 'cursed_knight', region: 'sunken_ruins', x: -88, z: -80 },
@@ -447,6 +568,9 @@ export function createInitialEnemies(): EnemyState[] {
       stateTimer: 1.5,
       targetPlayerId: null,
       attackKind: def.attackKind,
+      attackVariant: 0,
+      invisibleTimer: 0,
+      blocking: false,
       respawnTimer: 0
     };
   });

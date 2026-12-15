@@ -10,10 +10,12 @@ import {
   CoopDoorState,
   RegionId,
   ShrineState,
-  TrapState
+  TrapState,
+  WorldEnvironmentState
 } from '../../../shared/types';
 import { assetManager, ModelKey } from './assetLoader';
 import { generateTerrainPBRTextures } from './pbrTextures';
+import { ResolvedGraphicsProfile } from './graphicsSettings';
 
 export interface WorldHandles {
   waterMesh: THREE.Mesh;
@@ -28,7 +30,9 @@ export interface WorldHandles {
   dirLight: THREE.DirectionalLight;
   update: (
     time: number,
+    dt: number,
     playerRegion: RegionId,
+    env: WorldEnvironmentState,
     shrines: ShrineState[],
     chests: ChestState[],
     collectibles: CollectibleState[],
@@ -38,7 +42,6 @@ export interface WorldHandles {
   ) => void;
 }
 
-// Deterministic pseudo-random helper so both players see the exact same forest & rocks
 function seeded(i: number): number {
   const x = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
   return x - Math.floor(x);
@@ -63,42 +66,88 @@ function placeModel(
 
 function getVisualTerrainHeight(x: number, z: number): number {
   const base = getTerrainHeight(x, z);
-  // Surrounding distant mountain ring outside playable bounds (x in [-178..176], z in [-172..82])
   const distEdgeX = Math.max(0, Math.abs(x) - 168);
   const distEdgeZ = Math.max(0, z > 72 ? z - 72 : z < -164 ? -164 - z : 0);
   const edge = Math.max(distEdgeX, distEdgeZ);
   if (edge > 0) {
     const ridge =
-      Math.sin(x * 0.045) * Math.cos(z * 0.042) * 0.5 + 0.5 +
+      Math.sin(x * 0.045) * Math.cos(z * 0.042) * 0.5 +
+      0.5 +
       Math.sin(x * 0.11 + z * 0.09) * 0.25;
-    return base + Math.min(44, edge * 0.85 * (0.65 + ridge));
+    return base + Math.min(46, edge * 0.88 * (0.65 + ridge));
   }
   return base;
 }
 
-export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): WorldHandles {
-  // 1. HDRI Environment Reflection Map for realistic PBR metal/water speculars
+/**
+ * Creates GPU-instanced meshes from a GLB asset for mobile & 1080p performance.
+ */
+function addInstancedModel(
+  scene: THREE.Scene,
+  key: ModelKey,
+  transforms: Array<{ x: number; y: number; z: number; rotY: number; scale: number }>,
+  castShadow: boolean
+) {
+  if (transforms.length === 0) return;
+  const asset = assetManager.getAsset(key);
+  if (!asset) return;
+
+  const baseScale = asset.rawSize.y > 0.001 ? 1 / asset.rawSize.y : 1;
+  const dummy = new THREE.Object3D();
+
+  asset.scene.updateMatrixWorld(true);
+  asset.scene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+
+    const inst = new THREE.InstancedMesh(mesh.geometry, mesh.material, transforms.length);
+    inst.castShadow = castShadow;
+    inst.receiveShadow = true;
+
+    // Preserve local transform inside GLB root relative to scene root
+    const localMat = mesh.matrixWorld.clone();
+
+    for (let i = 0; i < transforms.length; i++) {
+      const t = transforms[i];
+      const s = t.scale * baseScale;
+      dummy.position.set(t.x, t.y - asset.rawMinY * s, t.z);
+      dummy.rotation.set(0, t.rotY, 0);
+      dummy.scale.setScalar(s);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix.clone().multiply(localMat));
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    scene.add(inst);
+  });
+}
+
+export function buildFantasyWorld(
+  scene: THREE.Scene,
+  renderer: THREE.WebGLRenderer,
+  profile: ResolvedGraphicsProfile
+): WorldHandles {
+  // 1. HDRI Environment Reflection Map
   const hdr = assetManager.getHDRI();
   if (hdr) {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     const envRT = pmrem.fromEquirectangular(hdr);
     scene.environment = envRT.texture;
-    scene.environmentIntensity = 0.65;
+    scene.environmentIntensity = profile.isMobile ? 0.45 : 0.65;
     pmrem.dispose();
   }
 
-  // 2. Atmospheric Sky Dome + Moon + Stars
-  const skyGeo = new THREE.SphereGeometry(280, 32, 20);
+  // 2. Dynamic Day/Night Sky Dome + Sun + Moon + Stars + Moving Clouds
+  const skyUniforms = {
+    topColor: { value: new THREE.Color('#091638') },
+    midColor: { value: new THREE.Color('#274373') },
+    horizonColor: { value: new THREE.Color('#6b7a96') }
+  };
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
     fog: false,
-    uniforms: {
-      topColor: { value: new THREE.Color('#090f24') },
-      midColor: { value: new THREE.Color('#1d243b') },
-      horizonColor: { value: new THREE.Color('#3b3248') }
-    },
+    uniforms: skyUniforms,
     vertexShader: `
       varying vec3 vWorldPos;
       void main() {
@@ -114,39 +163,66 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
       varying vec3 vWorldPos;
       void main() {
         float h = normalize(vWorldPos).y;
-        vec3 col = mix(horizonColor, midColor, smoothstep(-0.05, 0.22, h));
-        col = mix(col, topColor, smoothstep(0.22, 0.78, h));
+        vec3 col = mix(horizonColor, midColor, smoothstep(-0.05, 0.25, h));
+        col = mix(col, topColor, smoothstep(0.25, 0.82, h));
         gl_FragColor = vec4(col, 1.0);
       }
     `
   });
-  scene.add(new THREE.Mesh(skyGeo, skyMat));
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(310, 32, 20), skyMat));
+
+  const sunDisc = new THREE.Mesh(
+    new THREE.SphereGeometry(8.5, 20, 16),
+    new THREE.MeshBasicMaterial({ color: '#fff3c4', fog: false })
+  );
+  scene.add(sunDisc);
 
   const moonMesh = new THREE.Mesh(
-    new THREE.SphereGeometry(9, 24, 18),
-    new THREE.MeshBasicMaterial({ color: '#fef3c7', fog: false })
+    new THREE.SphereGeometry(9.5, 24, 18),
+    new THREE.MeshBasicMaterial({ color: '#e2e8f0', fog: false })
   );
-  moonMesh.position.set(-68, 86, -195);
   scene.add(moonMesh);
 
-  const starCount = 450;
+  const starCount = profile.isMobile ? 220 : 480;
   const starPos = new Float32Array(starCount * 3);
   for (let i = 0; i < starCount; i++) {
     const theta = seeded(i * 3) * Math.PI * 2;
-    const phi = seeded(i * 3 + 1) * Math.PI * 0.42;
-    const r = 245;
+    const phi = seeded(i * 3 + 1) * Math.PI * 0.44;
+    const r = 265;
     starPos[i * 3] = Math.sin(phi) * Math.cos(theta) * r;
     starPos[i * 3 + 1] = Math.cos(phi) * r + 15;
     starPos[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r - 45;
   }
   const starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-  scene.add(
-    new THREE.Points(
-      starGeo,
-      new THREE.PointsMaterial({ color: '#f1f5f9', size: 0.9, transparent: true, opacity: 0.85, fog: false })
-    )
-  );
+  const starMat = new THREE.PointsMaterial({
+    color: '#f8fafc',
+    size: 1.0,
+    transparent: true,
+    opacity: 0.4,
+    fog: false
+  });
+  scene.add(new THREE.Points(starGeo, starMat));
+
+  // Moving Clouds
+  const cloudGroup = new THREE.Group();
+  const cloudMat = new THREE.MeshStandardMaterial({
+    color: '#e2e8f0',
+    roughness: 1.0,
+    metalness: 0.0,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false
+  });
+  const clouds: Array<{ mesh: THREE.Mesh; speed: number }> = [];
+  for (let i = 0; i < 16; i++) {
+    const c = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 8), cloudMat);
+    c.scale.set(16 + seeded(i) * 14, 3.2 + seeded(i + 5) * 2.4, 9 + seeded(i + 9) * 8);
+    c.position.set(-190 + seeded(i * 3) * 380, 62 + seeded(i * 7) * 18, -190 + seeded(i * 11) * 290);
+    cloudGroup.add(c);
+    clouds.push({ mesh: c, speed: 1.2 + seeded(i * 13) * 1.4 });
+  }
+  scene.add(cloudGroup);
 
   // 3. Directional Sunlight / Moonlight + Hemisphere Light
   const ambientLight = new THREE.HemisphereLight('#a5b8db', '#272432', 1.25);
@@ -154,39 +230,50 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
 
   const dirLight = new THREE.DirectionalLight('#ffdfb8', 2.05);
   dirLight.position.set(55, 85, 42);
-  dirLight.castShadow = true;
-  dirLight.shadow.mapSize.set(2048, 2048);
-  dirLight.shadow.bias = -0.0005;
-  dirLight.shadow.camera.near = 10;
-  dirLight.shadow.camera.far = 240;
-  const d = 92;
-  dirLight.shadow.camera.left = -d;
-  dirLight.shadow.camera.right = d;
-  dirLight.shadow.camera.top = d;
-  dirLight.shadow.camera.bottom = -d;
+  dirLight.castShadow = profile.shadowsEnabled;
+  if (profile.shadowsEnabled) {
+    dirLight.shadow.mapSize.set(profile.shadowMapSize, profile.shadowMapSize);
+    dirLight.shadow.bias = -0.0005;
+    dirLight.shadow.camera.near = 10;
+    dirLight.shadow.camera.far = 240;
+    const d = profile.isMobile ? 62 : 95;
+    dirLight.shadow.camera.left = -d;
+    dirLight.shadow.camera.right = d;
+    dirLight.shadow.camera.top = d;
+    dirLight.shadow.camera.bottom = -d;
+  }
   scene.add(dirLight);
   scene.add(dirLight.target);
 
-  // 4. PBR Textured Landscape Terrain with Surrounding Mountain Peaks
-  const pbr = generateTerrainPBRTextures();
+  // 4. Poly Haven 1K PBR Terrain + Road Biome Blending
+  const fallbackPbr = generateTerrainPBRTextures();
+  const grassDiff = assetManager.getTexture('tex_grass_diff') || fallbackPbr.albedoMap;
+  const grassNor = assetManager.getTexture('tex_grass_nor') || fallbackPbr.normalMap;
+  const grassRough = assetManager.getTexture('tex_grass_rough') || fallbackPbr.roughnessMap;
+  [grassDiff, grassNor, grassRough].forEach((t) => {
+    t.repeat.set(44, 34);
+  });
+
   const width = 440;
   const depth = 320;
   const centerX = 0;
   const centerZ = -48;
-  const segX = 180;
-  const segZ = 140;
+  const segX = profile.isMobile ? 120 : 180;
+  const segZ = profile.isMobile ? 96 : 140;
 
   const terrainGeo = new THREE.PlaneGeometry(width, depth, segX, segZ);
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position;
   const colors = new Float32Array(posAttr.count * 3);
 
-  const colGrass = new THREE.Color('#3c5e3a');
-  const colDirt = new THREE.Color('#6b5742');
-  const colCobble = new THREE.Color('#5a5b63');
-  const colForest = new THREE.Color('#274d33');
-  const colRuins = new THREE.Color('#2a283d');
-  const colMountain = new THREE.Color('#3a3e4d');
+  const colGrass = new THREE.Color('#6b8f5e');
+  const colDirt = new THREE.Color('#8c6d4e');
+  const colMud = new THREE.Color('#5a4635');
+  const colSand = new THREE.Color('#a89371');
+  const colCobble = new THREE.Color('#777a85');
+  const colForest = new THREE.Color('#446b4b');
+  const colRuins = new THREE.Color('#3a3754');
+  const colMountain = new THREE.Color('#4c5061');
   const tempCol = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
@@ -198,28 +285,27 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     const reg = getRegionAt(wx, wz);
     if (wy > 6.5) {
       tempCol.copy(colMountain);
+    } else if (Math.abs(wz + 32) < 13 && Math.abs(wx) < 52 && wy < -0.5) {
+      // Sandy / muddy riverbank
+      tempCol.copy(wy < -2 ? colMud : colSand);
     } else if (reg === 'whispering_forest') {
       tempCol.copy(colForest);
-      // Forest trail toward Boss 2
-      if (Math.abs(wz - 12) < 3.2 && wx < 95) tempCol.lerp(colDirt, 0.72);
+      if (Math.abs(wz - 12) < 3.2 && wx < 95) tempCol.lerp(colMud, 0.72);
     } else if (reg === 'sunken_ruins') {
       tempCol.copy(colRuins);
     } else {
       tempCol.copy(colGrass);
-      // Dirt & stone roads from Spawn -> Bridge -> Castle -> Ashen Warden
       if (Math.abs(wx) < 4.5 && wz > -135 && wz < 22) {
         tempCol.lerp(wz < -48 ? colCobble : colDirt, 0.85);
       }
-      // East forest trail
       if (Math.abs(wz - 10) < 3.5 && wx > 0 && wx < 56) {
         tempCol.lerp(colDirt, 0.8);
       }
-      // Village dirt plaza
-      if (Math.hypot(wx + 24, wz - 14) < 12) {
-        tempCol.lerp(colDirt, 0.6);
+      if (Math.hypot(wx + 24, wz - 14) < 14) {
+        tempCol.lerp(colCobble, 0.65);
       }
     }
-    const n = Math.sin(wx * 0.22) * Math.cos(wz * 0.21) * 0.05;
+    const n = Math.sin(wx * 0.22) * Math.cos(wz * 0.21) * 0.06;
     colors[i * 3] = Math.max(0, Math.min(1, tempCol.r + n));
     colors[i * 3 + 1] = Math.max(0, Math.min(1, tempCol.g + n));
     colors[i * 3 + 2] = Math.max(0, Math.min(1, tempCol.b + n));
@@ -228,27 +314,46 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   terrainGeo.computeVertexNormals();
 
   const terrainMat = new THREE.MeshStandardMaterial({
-    map: pbr.albedoMap,
-    normalMap: pbr.normalMap,
-    normalScale: new THREE.Vector2(0.95, 0.95),
-    roughnessMap: pbr.roughnessMap,
+    map: grassDiff,
+    normalMap: grassNor,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    roughnessMap: grassRough,
     vertexColors: true,
-    roughness: 0.9,
+    roughness: 0.88,
     metalness: 0.05
   });
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   scene.add(terrainMesh);
 
-  // 5. High-Quality Water River & Waterfall
-  const waterGeo = new THREE.PlaneGeometry(118, 28, 48, 16);
+  // Stone-paved main road slabs from Spawn -> Bridge -> Castle
+  const cobbleDiff = assetManager.getTexture('tex_cobble_diff');
+  const cobbleNor = assetManager.getTexture('tex_cobble_nor');
+  if (cobbleDiff && cobbleNor) {
+    cobbleDiff.repeat.set(2, 24);
+    cobbleNor.repeat.set(2, 24);
+    const roadMat = new THREE.MeshStandardMaterial({
+      map: cobbleDiff,
+      normalMap: cobbleNor,
+      roughness: 0.78,
+      metalness: 0.08
+    });
+    const roadMesh = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 72, 4, 24), roadMat);
+    roadMesh.rotation.x = -Math.PI / 2;
+    roadMesh.position.set(0, 0.06, -86);
+    roadMesh.receiveShadow = true;
+    scene.add(roadMesh);
+  }
+
+  // 5. Reflective Water River, Pond & Waterfall
+  const waterGeo = new THREE.PlaneGeometry(118, 28, 36, 12);
   waterGeo.rotateX(-Math.PI / 2);
   const waterMat = new THREE.MeshStandardMaterial({
     color: '#17485c',
-    normalMap: pbr.waterNormalMap,
-    normalScale: new THREE.Vector2(0.8, 0.8),
-    roughness: 0.12,
-    metalness: 0.85,
+    normalMap: fallbackPbr.waterNormalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughness: 0.1,
+    metalness: 0.88,
     transparent: true,
     opacity: 0.84
   });
@@ -257,20 +362,18 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   waterMesh.receiveShadow = true;
   scene.add(waterMesh);
 
-  // Small Pond in Whispering Forest (around 78, -14)
   const pond = new THREE.Mesh(new THREE.CircleGeometry(9.5, 28), waterMat);
   pond.rotation.x = -Math.PI / 2;
   pond.position.set(78, getTerrainHeight(78, -14) - 0.15, -14);
   scene.add(pond);
 
-  // Waterfall cascading down western cliff into river gorge at (-44, -32)
   const wfMat = new THREE.MeshStandardMaterial({
     color: '#7dd3fc',
     emissive: '#38bdf8',
     emissiveIntensity: 0.45,
-    normalMap: pbr.waterNormalMap,
+    normalMap: fallbackPbr.waterNormalMap,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.74,
     roughness: 0.15
   });
   const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(6.5, 13), wfMat);
@@ -278,7 +381,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   waterfall.rotation.y = Math.PI / 2;
   scene.add(waterfall);
 
-  // 6. Stone Bridge (Real medieval stone bridge segments + Watchtowers + Torches)
+  // 6. Stone Bridge + Wooden Footbridge into Whispering Forest
   for (let z = -46; z <= -18; z += 4) {
     const h = getTerrainHeight(0, z);
     const seg = assetManager.spawnClone('env_bridge', 3.4);
@@ -286,7 +389,6 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     seg.scale.z *= 1.6;
     seg.position.set(0, h - 1.15, z);
     scene.add(seg);
-
     if (z === -46 || z === -34 || z === -22) {
       for (const sx of [-4.4, 4.4]) {
         placeModel(scene, 'prop_torch', sx, z, 2.2, 0, h + 0.35);
@@ -295,17 +397,48 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   }
   placeModel(scene, 'env_watchtower', -6.8, -18, 9.5, 0);
   placeModel(scene, 'env_watchtower', 6.8, -18, 9.5, 0);
+  // Wooden footbridge crossing east forest trail
+  placeModel(scene, 'env_bridge', 52, 10, 2.2, Math.PI / 2);
 
-  // 7. World Obstacles -> Real 3D Medieval Houses, Castle Walls, Towers, Trees, Statues, Pillars!
+  // 7. Medieval Village, Blacksmith, Tavern, Hall, Church/Bell Tower, Mill, Castle Walls & Ruins
   const foliageGroups: THREE.Object3D[] = [];
   let treeVar = 0;
   let houseVar = 0;
 
+  const applyCastleStoneTone = (rootObj: THREE.Object3D) => {
+    rootObj.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const toneMat = (orig: THREE.Material) => {
+        const m = orig.clone() as THREE.MeshStandardMaterial;
+        if (m.color) {
+          const lum = 0.2126 * m.color.r + 0.7152 * m.color.g + 0.0722 * m.color.b;
+          if (lum > 0.42) {
+            m.color.multiplyScalar(0.56);
+          }
+        }
+        m.roughness = Math.max(m.roughness ?? 0.85, 0.85);
+        if (cobbleNor && !m.normalMap) {
+          m.normalMap = cobbleNor;
+          m.normalScale = new THREE.Vector2(0.65, 0.65);
+        }
+        return m;
+      };
+      mesh.material = Array.isArray(mesh.material) ? mesh.material.map(toneMat) : toneMat(mesh.material);
+    });
+  };
+
   for (const obs of WORLD_OBSTACLES) {
     const baseY = obs.yBase ?? getTerrainHeight(obs.x, obs.z);
     if (obs.kind === 'house') {
-      const keys: ModelKey[] = ['env_house_1', 'env_house_2', 'env_house_3', 'env_inn'];
-      const key = keys[houseVar++ % keys.length];
+      let key: ModelKey = 'env_house_1';
+      if (obs.id === 'vil_smith') key = 'env_blacksmith';
+      else if (obs.id === 'vil_tavern') key = 'env_inn';
+      else if (obs.id === 'vil_hall') key = 'env_bell_tower';
+      else {
+        const keys: ModelKey[] = ['env_house_1', 'env_house_2', 'env_house_3'];
+        key = keys[houseVar++ % keys.length];
+      }
       const h = placeModel(scene, key, obs.x, obs.z, obs.height * 1.45, (houseVar % 4) * (Math.PI / 2), baseY);
       h.scale.x *= 1.15;
       h.scale.z *= 1.15;
@@ -314,8 +447,8 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
       const t = placeModel(scene, key, obs.x, obs.z, obs.height * 1.15, 0, baseY);
       t.scale.x *= 1.35;
       t.scale.z *= 1.35;
+      applyCastleStoneTone(t);
     } else if (obs.kind === 'wall') {
-      // Span wall models cleanly across the obstacle's width or depth
       const alongX = obs.halfW >= obs.halfD;
       const span = (alongX ? obs.halfW : obs.halfD) * 2;
       const count = Math.max(1, Math.round(span / 6.5));
@@ -333,6 +466,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
           baseY
         );
         w.scale.x *= 1.3;
+        applyCastleStoneTone(w);
       }
     } else if (obs.kind === 'ruin_pillar') {
       const pKey: ModelKey = obs.id.includes('3') ? 'prop_column_broken' : 'prop_column';
@@ -353,13 +487,22 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     }
   }
 
-  // Castle Banners, Ruin Archway & Village Storytelling Props (Carts, Barrels, Crates, Campfires, Fences)
+  // Rich Medieval Village Props (Market Stalls, Mill, Haystacks, Tables, Chairs, Benches, Wagons, Barrels, Crates)
   placeModel(scene, 'env_banner', -5.6, -49, 4.0, 0);
   placeModel(scene, 'env_banner', 5.6, -49, 4.0, 0);
   placeModel(scene, 'env_well', -14, 15, 2.6, 0.4);
-  placeModel(scene, 'env_bell_tower', 24, 24, 9.2, -0.5);
+  placeModel(scene, 'env_mill', -36, 36, 10.5, -0.4);
+  placeModel(scene, 'env_market_stall', -12, 8, 2.9, 0.25);
+  placeModel(scene, 'env_market_stall', 12, 10, 2.9, -0.35);
   placeModel(scene, 'prop_cart', -18, 18, 1.8, 0.8);
   placeModel(scene, 'prop_cart', 18, 14, 1.8, -0.6);
+  placeModel(scene, 'prop_haystack', -29, 25, 1.6, 0.4);
+  placeModel(scene, 'prop_haystack', -31, 26, 1.4, 1.1);
+  placeModel(scene, 'prop_table', 15, 6, 1.0, 0.1);
+  placeModel(scene, 'prop_chair', 14.2, 5.4, 1.1, 0.7);
+  placeModel(scene, 'prop_chair', 15.8, 6.6, 1.1, -2.4);
+  placeModel(scene, 'prop_bench', -7, 13, 0.9, 1.57);
+  placeModel(scene, 'prop_bench', 7, 13, 0.9, -1.57);
   placeModel(scene, 'prop_bonfire', -21, 13, 1.1, 0);
   placeModel(scene, 'prop_bonfire', 14, 11, 1.1, 0);
   placeModel(scene, 'prop_barrel', -19.5, 19.5, 1.0, 0.2);
@@ -369,7 +512,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   placeModel(scene, 'prop_fence', -13, 21, 1.1, 0.15);
   placeModel(scene, 'prop_fence', -10.5, 21.4, 1.1, 0.15);
 
-  // Graveyard Gravestones, Skulls & Dead Trees (east of castle)
+  // Graveyard Gravestones, Skulls & Dead Trees
   for (let i = 0; i < 14; i++) {
     const gx = 22 + (i % 4) * 5.2 + seeded(i) * 1.1;
     const gz = -52 - Math.floor(i / 4) * 5.6 + seeded(i + 30) * 1.0;
@@ -380,19 +523,19 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   placeModel(scene, 'env_dead_tree_1', 39, -54, 7.2, 0.8);
   placeModel(scene, 'env_dead_tree_2', 36, -74, 8.0, -1.2);
 
-  // Sunken Ruins Entrance Archways & Underground Pillars
+  // Sunken Ruins Entrance Archways
   placeModel(scene, 'prop_dungeon_arch', -58, -62, 7.5, Math.PI / 2);
   placeModel(scene, 'prop_candelabrum', -65, -62, 2.5, 0);
   placeModel(scene, 'prop_candelabrum', -65, -70, 2.5, 0);
   placeModel(scene, 'prop_dungeon_arch', -122, -108, 7.8, 0);
 
-  // 8. Dense Natural Forests, Dead Trees, Bushes, Grass Patches, Flowers & Boulders
+  // 8. Trees (kept as distinct hero trees with wind sway; density scaled by device profile)
   const treeKeys: ModelKey[] = ['env_tree_1', 'env_tree_2', 'env_pine_1', 'env_pine_2', 'env_willow_1'];
   const deadKeys: ModelKey[] = ['env_dead_tree_1', 'env_dead_tree_2'];
+  const maxTrees = Math.round(115 * profile.vegetationDensity);
 
-  // Forest & Kingdom Perimeter Trees (avoiding roads, bridge, and boss arenas)
-  for (let i = 0; i < 110; i++) {
-    const isForest = i < 72;
+  for (let i = 0; i < maxTrees; i++) {
+    const isForest = i < Math.round(maxTrees * 0.66);
     const tx = isForest
       ? 56 + seeded(i * 7 + 1) * 116
       : (seeded(i * 7 + 1) > 0.5 ? 1 : -1) * (16 + seeded(i * 11 + 2) * 38);
@@ -400,62 +543,84 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
       ? -40 + seeded(i * 13 + 3) * 118
       : -135 + seeded(i * 17 + 4) * 195;
 
-    // Keep clear of bridge channel, castle interior, trails, and boss arenas
     if (Math.abs(tz + 32) < 15 && Math.abs(tx) < 52) continue;
     if (Math.abs(tx) < 33 && tz < -47 && tz > -98) continue;
-    if (Math.hypot(tx, tz - 14) < 13) continue;
+    if (Math.hypot(tx, tz - 14) < 14) continue;
     if (Math.hypot(tx, tz + 122) < 23) continue;
     if (Math.hypot(tx - 146, tz - 42) < 23) continue;
     if (Math.hypot(tx - 78, tz + 14) < 11) continue;
     if (Math.abs(tz - 12) < 4.5 && tx > 0 && tx < 95) continue;
 
     const isDead = !isForest && seeded(i * 19) > 0.55;
-    const key = isDead
-      ? deadKeys[i % deadKeys.length]
-      : treeKeys[i % treeKeys.length];
+    const key = isDead ? deadKeys[i % deadKeys.length] : treeKeys[i % treeKeys.length];
     const h = 6.2 + seeded(i * 23) * 5.8;
     const tr = placeModel(scene, key, tx, tz, h, seeded(i * 29) * Math.PI * 2);
     if (!isDead) foliageGroups.push(tr);
   }
 
-  // Bushes, Grass Patches, Flowers, Mossy Logs & Stumps
-  const natureClutter: ModelKey[] = [
+  // 9. GPU-Instanced Grass, Bushes, Flowers, Ferns & Rocks (High density, minimal draw calls!)
+  const instBuckets = new Map<ModelKey, Array<{ x: number; y: number; z: number; rotY: number; scale: number }>>();
+  const pushInst = (k: ModelKey, x: number, z: number, scale: number, rotY: number) => {
+    if (!instBuckets.has(k)) instBuckets.set(k, []);
+    instBuckets.get(k)!.push({ x, y: getTerrainHeight(x, z), z, rotY, scale });
+  };
+
+  const vegCount = Math.round(520 * profile.vegetationDensity);
+  const vegPool: ModelKey[] = [
     'env_grass_1',
     'env_grass_2',
-    'env_grass_1',
+    'env_flowers',
     'env_bush_1',
     'env_bush_2',
-    'env_flowers',
     'env_plant_1',
-    'env_stump_moss',
-    'env_log_moss'
+    'env_plant_2',
+    'env_plant_3'
   ];
-  for (let i = 0; i < 240; i++) {
-    const gx = -52 + seeded(i * 31 + 5) * 222;
+  for (let i = 0; i < vegCount; i++) {
+    const gx = -54 + seeded(i * 31 + 5) * 224;
     const gz = -138 + seeded(i * 37 + 7) * 214;
-    if (Math.abs(tzCheck(gz)) < 11 && Math.abs(gx) < 50) continue;
+    if (Math.abs(gz + 32) < 11 && Math.abs(gx) < 50) continue;
     if (Math.abs(gx) < 5.5 && gz > -135 && gz < 20) continue;
-    if (gx < -45 && gz < -35) continue; // underground ruins
+    if (gx < -45 && gz < -35) continue;
     if (Math.hypot(gx - 78, gz + 14) < 9.5) continue;
 
-    const key = natureClutter[i % natureClutter.length];
-    const targetH =
+    const key = vegPool[i % vegPool.length];
+    const s =
       key === 'env_grass_1' || key === 'env_grass_2'
-        ? 0.8 + seeded(i) * 0.65
+        ? 0.85 + seeded(i) * 0.65
         : key === 'env_flowers'
-        ? 0.65
+        ? 0.72
         : key === 'env_bush_1' || key === 'env_bush_2'
-        ? 1.4 + seeded(i) * 0.9
+        ? 1.35 + seeded(i) * 0.85
         : 1.05;
-    placeModel(scene, key, gx, gz, targetH, seeded(i * 41) * Math.PI * 2);
+    pushInst(key, gx, gz, s, seeded(i * 41) * Math.PI * 2);
   }
 
-  // Glowing Bioluminescent Mushrooms in Whispering Forest
-  for (let i = 0; i < 36; i++) {
+  const rockCount = Math.round(120 * profile.vegetationDensity);
+  const rockKeys: ModelKey[] = ['env_rock_1', 'env_rock_3', 'env_rock_5', 'env_rock_moss_1', 'env_rock_moss_3'];
+  for (let i = 0; i < rockCount; i++) {
+    const rx = -158 + seeded(i * 53 + 13) * 328;
+    const rz = -158 + seeded(i * 59 + 17) * 234;
+    if (Math.abs(rx) < 8 && rz > -135 && rz < 24) continue;
+    if (Math.hypot(rx - 146, rz - 42) < 20) continue;
+    if (Math.hypot(rx + 150, rz + 142) < 22) continue;
+    pushInst(rockKeys[i % rockKeys.length], rx, rz, 1.1 + seeded(i * 61) * 2.5, seeded(i * 67) * Math.PI * 2);
+  }
+
+  for (const [k, list] of instBuckets.entries()) {
+    addInstancedModel(scene, k, list, k.includes('rock') || k.includes('bush'));
+  }
+
+  // Mossy Logs, Stumps & Bioluminescent Forest Mushrooms
+  for (let i = 0; i < 18; i++) {
     const mx = 60 + seeded(i * 43 + 9) * 108;
     const mz = -28 + seeded(i * 47 + 11) * 102;
-    const mKey: ModelKey = i % 2 === 0 ? 'env_mushroom_1' : 'env_mushroom_2';
-    const mush = placeModel(scene, mKey, mx, mz, 0.75 + seeded(i) * 0.45, seeded(i) * Math.PI * 2);
+    placeModel(scene, i % 2 === 0 ? 'env_log_moss' : 'env_stump_moss', mx, mz, 1.1, seeded(i) * Math.PI * 2);
+  }
+  for (let i = 0; i < 32; i++) {
+    const mx = 60 + seeded(i * 43 + 19) * 108;
+    const mz = -28 + seeded(i * 47 + 21) * 102;
+    const mush = placeModel(scene, i % 2 === 0 ? 'env_mushroom_1' : 'env_mushroom_2', mx, mz, 0.8 + seeded(i) * 0.45, seeded(i) * Math.PI * 2);
     mush.traverse((o) => {
       const mm = o as THREE.Mesh;
       if (mm.isMesh && mm.material) {
@@ -467,18 +632,6 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     });
   }
 
-  // Rocks & Boulders scattered naturally across hills, cliffs & riverbanks
-  const rockKeys: ModelKey[] = ['env_rock_1', 'env_rock_3', 'env_rock_5', 'env_rock_moss_1', 'env_rock_moss_3'];
-  for (let i = 0; i < 85; i++) {
-    const rx = -158 + seeded(i * 53 + 13) * 328;
-    const rz = -158 + seeded(i * 59 + 17) * 234;
-    if (Math.abs(rx) < 8 && rz > -135 && rz < 24) continue;
-    if (Math.hypot(rx - 146, rz - 42) < 20) continue;
-    if (Math.hypot(rx + 150, rz + 142) < 22) continue;
-    const rH = 1.1 + seeded(i * 61) * 2.4;
-    placeModel(scene, rockKeys[i % rockKeys.length], rx, rz, rH, seeded(i * 67) * Math.PI * 2);
-  }
-
   // Sunken Ruins Cavern Canopy Overhang
   const cavernRoof = new THREE.Mesh(
     new THREE.BoxGeometry(128, 4, 134),
@@ -487,27 +640,66 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   cavernRoof.position.set(-116, 12.5, -104);
   scene.add(cavernRoof);
 
-  // 9. Eternal Shrines (Bonfire + Sword Pedestal + Point Light + Glowing Rune Ring)
+  // 10. Ambient Wildlife (Flying Birds & Forest Deer / Foxes)
+  const birds: Array<{ root: THREE.Group; mixer: THREE.AnimationMixer; cx: number; cz: number; radius: number; speed: number; y: number; phase: number }> = [];
+  const birdAsset = assetManager.getAsset('wild_bird');
+  for (let i = 0; i < (profile.isMobile ? 3 : 6); i++) {
+    const bird = assetManager.spawnClone('wild_bird', 1.4);
+    const mixer = new THREE.AnimationMixer(bird);
+    if (birdAsset?.animations[0]) {
+      const act = mixer.clipAction(birdAsset.animations[0]);
+      act.setEffectiveTimeScale(1.1 + i * 0.1);
+      act.play();
+    }
+    scene.add(bird);
+    birds.push({
+      root: bird,
+      mixer,
+      cx: i % 2 === 0 ? 0 : 95,
+      cz: i % 2 === 0 ? -32 : 18,
+      radius: 26 + i * 9,
+      speed: 0.22 + i * 0.04,
+      y: 22 + i * 3.5,
+      phase: i * 1.3
+    });
+  }
+
+  const wildlife: Array<{ root: THREE.Group; mixer: THREE.AnimationMixer; homeX: number; homeZ: number; yaw: number }> = [];
+  const wildlifeCoords = [
+    { key: 'wild_deer' as ModelKey, x: 64, z: 6, h: 1.65 },
+    { key: 'wild_deer' as ModelKey, x: 82, z: -22, h: 1.55 },
+    { key: 'wild_fox' as ModelKey, x: 58, z: 24, h: 0.72 },
+    { key: 'wild_fox' as ModelKey, x: -34, z: 30, h: 0.72 }
+  ];
+  for (const w of wildlifeCoords) {
+    const m = placeModel(scene, w.key, w.x, w.z, w.h, seeded(w.x));
+    const mixer = new THREE.AnimationMixer(m);
+    const clips = assetManager.getAsset(w.key)?.animations || [];
+    const walkClip = clips.find((c) => c.name.includes('Walk') || c.name.includes('Idle'));
+    if (walkClip) {
+      const clean = new THREE.AnimationClip('w', walkClip.duration, walkClip.tracks.filter((t) => !t.name.endsWith('.position')));
+      mixer.clipAction(clean).play();
+    }
+    wildlife.push({ root: m, mixer, homeX: w.x, homeZ: w.z, yaw: seeded(w.z) * Math.PI * 2 });
+  }
+
+  // 11. Eternal Shrines
   const shrineVisuals = new Map<string, { flame: THREE.Mesh; light: THREE.PointLight; ring: THREE.Mesh }>();
-  const shrinePositions = [
+  for (const sp of [
     { id: 'shrine_awakening', x: 0, z: 14 },
     { id: 'shrine_castle', x: -18, z: -85 },
     { id: 'shrine_forest', x: 76, z: 12 },
     { id: 'shrine_ruins', x: -72, z: -66 },
     { id: 'shrine_throne', x: -122, z: -118 }
-  ];
-  for (const sp of shrinePositions) {
+  ]) {
     const y = getTerrainHeight(sp.x, sp.z);
     const grp = new THREE.Group();
     grp.position.set(sp.x, y, sp.z);
-
-    const bonfire = assetManager.spawnClone('prop_bonfire', 0.95);
-    grp.add(bonfire);
+    grp.add(assetManager.spawnClone('prop_bonfire', 0.95));
     const sword = assetManager.spawnClone('wep_moon_sword', 1.65);
     sword.position.set(0, 0.9, 0);
     sword.rotation.x = Math.PI;
     grp.add(sword);
-
     const flame = new THREE.Mesh(
       new THREE.OctahedronGeometry(0.32, 1),
       new THREE.MeshBasicMaterial({ color: '#fbbf24' })
@@ -526,23 +718,30 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     shrineVisuals.set(sp.id, { flame, light, ring });
   }
 
-  // 10. Treasure Chests (Real Closed/Open GLB Chests)
+  // 12. Interactive Treasure Chests & Crates
   const chestVisuals = new Map<string, { closedMesh: THREE.Group; openMesh: THREE.Group; glow: THREE.Mesh }>();
-  const chestDefs = [
-    { id: 'chest_village', x: -28, z: 16, yaw: 0.6 },
-    { id: 'chest_graveyard', x: 36, z: -62, yaw: -1.1 },
-    { id: 'chest_forest_glade', x: 92, z: -6, yaw: 0.2 },
-    { id: 'chest_forest_armor', x: 132, z: 66, yaw: -2.2 },
-    { id: 'chest_ruins_staff', x: -80, z: -98, yaw: 0.9 },
-    { id: 'chest_ruins_halberd', x: -115, z: -70, yaw: -0.7 }
+  const lootContainers: Array<{ id: string; kind: 'chest' | 'crate'; x: number; z: number; yaw: number }> = [
+    { id: 'crate_spawn_blade', kind: 'crate', x: -11, z: 18, yaw: 0.4 },
+    { id: 'crate_village_shield', kind: 'crate', x: 13, z: 16, yaw: -0.5 },
+    { id: 'chest_village', kind: 'chest', x: -28, z: 16, yaw: 0.6 },
+    { id: 'crate_smith_axe', kind: 'crate', x: -22, z: 28, yaw: 1.2 },
+    { id: 'chest_castle_katana', kind: 'chest', x: -21, z: -62, yaw: 0.9 },
+    { id: 'chest_castle_helm', kind: 'chest', x: 20, z: -84, yaw: -0.7 },
+    { id: 'chest_graveyard', kind: 'chest', x: 36, z: -62, yaw: -1.1 },
+    { id: 'chest_forest_glade', kind: 'chest', x: 92, z: -6, yaw: 0.2 },
+    { id: 'crate_forest_shield', kind: 'crate', x: 84, z: 36, yaw: 0.5 },
+    { id: 'chest_forest_armor', kind: 'chest', x: 132, z: 66, yaw: -2.2 },
+    { id: 'chest_ruins_staff', kind: 'chest', x: -80, z: -98, yaw: 0.9 },
+    { id: 'chest_ruins_halberd', kind: 'chest', x: -115, z: -70, yaw: -0.7 },
+    { id: 'chest_ruins_crown', kind: 'chest', x: -129, z: -124, yaw: 0.3 }
   ];
-  for (const cd of chestDefs) {
+  for (const cd of lootContainers) {
     const y = getTerrainHeight(cd.x, cd.z);
     const grp = new THREE.Group();
     grp.position.set(cd.x, y, cd.z);
     grp.rotation.y = cd.yaw;
 
-    const closedMesh = assetManager.spawnClone('prop_chest_closed', 1.15);
+    const closedMesh = assetManager.spawnClone(cd.kind === 'crate' ? 'prop_crate' : 'prop_chest_closed', cd.kind === 'crate' ? 1.1 : 1.15);
     const openMesh = assetManager.spawnClone('prop_chest_open', 1.45);
     openMesh.visible = false;
     const glow = new THREE.Mesh(
@@ -555,9 +754,9 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     chestVisuals.set(cd.id, { closedMesh, openMesh, glow });
   }
 
-  // 11. Collectibles (Real Scrolls & Glowing Crystals)
+  // 13. Collectibles
   const collectibleVisuals = new Map<string, THREE.Group>();
-  const colPositions = [
+  for (const cp of [
     { id: 'col_lore_1', x: 6, z: -2, color: '#fde68a', isScroll: true },
     { id: 'col_shard_1', x: -19, z: 8, color: '#fb923c', isScroll: false },
     { id: 'col_shard_2', x: 22, z: -72, color: '#fb923c', isScroll: false },
@@ -567,8 +766,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     { id: 'col_lore_3', x: -76, z: -74, color: '#fde68a', isScroll: true },
     { id: 'col_shard_4', x: -94, z: -104, color: '#fb923c', isScroll: false },
     { id: 'col_bloom_2', x: -128, z: -114, color: '#c084fc', isScroll: false }
-  ];
-  for (const cp of colPositions) {
+  ]) {
     const y = getTerrainHeight(cp.x, cp.z) + 0.65;
     const grp = new THREE.Group();
     grp.position.set(cp.x, y, cp.z);
@@ -582,13 +780,12 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     collectibleVisuals.set(cp.id, grp);
   }
 
-  // 12. Co-Op Twin Seal Ancient Gates
+  // 14. Co-Op Twin Seal Ancient Gates
   const doorVisuals = new Map<string, { gate: THREE.Group; padA: THREE.Mesh; padB: THREE.Mesh }>();
-  const doorDefs = [
-    { id: 'door_grove', x: 110, z: 30, yaw: Math.PI / 2, width: 9, padA: [104, 26], padB: [104, 34] },
-    { id: 'door_throne', x: -122, z: -110, yaw: 0, width: 10, padA: [-126, -104], padB: [-118, -104] }
-  ];
-  for (const dd of doorDefs) {
+  for (const dd of [
+    { id: 'door_grove', x: 110, z: 30, yaw: Math.PI / 2, padA: [104, 26], padB: [104, 34] },
+    { id: 'door_throne', x: -122, z: -110, yaw: 0, padA: [-126, -104], padB: [-118, -104] }
+  ]) {
     const y = getTerrainHeight(dd.x, dd.z);
     const gate = assetManager.spawnClone('env_wall_gate', 6.8);
     gate.scale.x *= 1.65;
@@ -600,11 +797,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
       const py = getTerrainHeight(px, pz);
       const pad = new THREE.Mesh(
         new THREE.CylinderGeometry(1.55, 1.7, 0.16, 24),
-        new THREE.MeshStandardMaterial({
-          color: '#312e81',
-          emissive: '#6366f1',
-          emissiveIntensity: 0.75
-        })
+        new THREE.MeshStandardMaterial({ color: '#312e81', emissive: '#6366f1', emissiveIntensity: 0.75 })
       );
       pad.position.set(px, py + 0.08, pz);
       scene.add(pad);
@@ -617,7 +810,7 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     });
   }
 
-  // 13. Traps in Sunken Ruins
+  // 15. Traps in Sunken Ruins
   const trapVisuals = new Map<string, THREE.Mesh>();
   for (const tc of [
     { id: 'trap_sr_1', x: -82, z: -86 },
@@ -635,8 +828,8 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     trapVisuals.set(tc.id, plate);
   }
 
-  // 14. Atmospheric Floating Fireflies / Ash Particles
-  const pCount = 600;
+  // 16. Atmospheric Floating Fireflies / Ash Particles
+  const pCount = profile.maxParticles;
   const pPos = new Float32Array(pCount * 3);
   for (let i = 0; i < pCount; i++) {
     pPos[i * 3] = (seeded(i * 71) - 0.5) * 350;
@@ -645,23 +838,54 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
   }
   const pGeo = new THREE.BufferGeometry();
   pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-  const pMat = new THREE.PointsMaterial({
-    color: '#fde68a',
-    size: 0.3,
-    transparent: true,
-    opacity: 0.68
-  });
+  const pMat = new THREE.PointsMaterial({ color: '#fde68a', size: 0.28, transparent: true, opacity: 0.65 });
   const particles = new THREE.Points(pGeo, pMat);
   scene.add(particles);
 
-  const fogColorKingdom = new THREE.Color('#192033');
-  const fogColorForest = new THREE.Color('#0f2923');
+  // 17. Dynamic Rain Particle System
+  const rainCount = profile.isMobile ? 260 : 620;
+  const rainPos = new Float32Array(rainCount * 3);
+  for (let i = 0; i < rainCount; i++) {
+    rainPos[i * 3] = (seeded(i * 83) - 0.5) * 90;
+    rainPos[i * 3 + 1] = seeded(i * 89) * 32;
+    rainPos[i * 3 + 2] = (seeded(i * 97) - 0.5) * 90;
+  }
+  const rainGeo = new THREE.BufferGeometry();
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+  const rainMat = new THREE.PointsMaterial({
+    color: '#cbd5e1',
+    size: 0.22,
+    transparent: true,
+    opacity: 0.6
+  });
+  const rainPoints = new THREE.Points(rainGeo, rainMat);
+  rainPoints.visible = false;
+  scene.add(rainPoints);
+
+  const fogColorDay = new THREE.Color('#4d5f78');
+  const fogColorSunset = new THREE.Color('#4f3644');
+  const fogColorNight = new THREE.Color('#13192c');
+  const fogColorForest = new THREE.Color('#152e27');
   const fogColorRuins = new THREE.Color('#100c1f');
-  const currentFogColor = new THREE.Color('#192033');
+  const currentFogColor = new THREE.Color('#273248');
+
+  const skyDayTop = new THREE.Color('#1d4ed8');
+  const skyDayMid = new THREE.Color('#60a5fa');
+  const skyDayHor = new THREE.Color('#bae6fd');
+
+  const skySunsetTop = new THREE.Color('#1e1b4b');
+  const skySunsetMid = new THREE.Color('#9d174d');
+  const skySunsetHor = new THREE.Color('#fb923c');
+
+  const skyNightTop = new THREE.Color('#050914');
+  const skyNightMid = new THREE.Color('#131a33');
+  const skyNightHor = new THREE.Color('#272b45');
 
   const update: WorldHandles['update'] = (
     time,
+    dt,
     playerRegion,
+    env,
     shrines,
     chests,
     collectibles,
@@ -669,35 +893,127 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     traps,
     sc
   ) => {
-    // Animate water normal offset & gentle tide
-    pbr.waterNormalMap.offset.x = time * 0.03;
-    pbr.waterNormalMap.offset.y = time * 0.018;
-    waterMesh.position.y = -2.05 + Math.sin(time * 1.4) * 0.05;
+    // Day/Night Sun & Moon Orbital Elevation
+    const sunAngle = (env.timeOfDay - 0.25) * Math.PI * 2; // 0.25 = sunrise (angle 0), 0.5 = noon (PI/2)
+    const sunY = Math.sin(sunAngle);
+    const sunX = Math.cos(sunAngle);
 
-    // Gentle tree sway in wind
-    for (let i = 0; i < foliageGroups.length; i++) {
-      foliageGroups[i].rotation.z = Math.sin(time * 0.85 + i) * 0.018;
+    sunDisc.position.set(sunX * 220, sunY * 180, -140);
+    sunDisc.visible = sunY > -0.1;
+
+    moonMesh.position.set(-sunX * 220, -sunY * 180, -165);
+    moonMesh.visible = -sunY > -0.1;
+
+    // Sky Colors & Star Visibility
+    const daylight = Math.max(0, Math.min(1, (sunY + 0.12) / 0.55));
+    const sunsetFactor = Math.max(0, 1 - Math.abs(sunY) * 4.5);
+
+    skyUniforms.topColor.value.copy(skyNightTop).lerp(skyDayTop, daylight).lerp(skySunsetTop, sunsetFactor * 0.65);
+    skyUniforms.midColor.value.copy(skyNightMid).lerp(skyDayMid, daylight).lerp(skySunsetMid, sunsetFactor * 0.75);
+    skyUniforms.horizonColor.value.copy(skyNightHor).lerp(skyDayHor, daylight).lerp(skySunsetHor, sunsetFactor * 0.85);
+
+    const isOvercast = env.weather === 'overcast' || env.weather === 'heavy_rain' || env.weather === 'thunderstorm';
+    if (isOvercast) {
+      skyUniforms.topColor.value.lerp(new THREE.Color('#1f2937'), 0.6);
+      skyUniforms.midColor.value.lerp(new THREE.Color('#374151'), 0.65);
+      skyUniforms.horizonColor.value.lerp(new THREE.Color('#4b5563'), 0.65);
     }
 
-    // Drift atmospheric fireflies/ash
+    starMat.opacity = Math.max(0, (1 - daylight * 1.4) * (isOvercast ? 0.15 : 0.9));
+
+    // Directional Light Color & Intensity + Lightning Flash
+    const flash = env.lightningFlash || 0;
+    if (sunY > 0) {
+      dirLight.position.set(sunX * 75, Math.max(22, sunY * 95), -45);
+      dirLight.color.set('#fff1d6').lerp(new THREE.Color('#fb923c'), sunsetFactor * 0.65);
+      dirLight.intensity = (1.15 + daylight * 1.15) * (isOvercast ? 0.65 : 1.0) + flash * 3.5;
+    } else {
+      dirLight.position.set(-sunX * 70, Math.max(25, -sunY * 85), -55);
+      dirLight.color.set('#a5b4fc');
+      dirLight.intensity = 1.05 + flash * 4.0;
+    }
+    ambientLight.intensity = 0.75 + daylight * 0.6 + flash * 1.5;
+
+    // Moving Clouds
+    cloudMat.opacity = env.weather === 'sunny' ? 0.25 : isOvercast ? 0.7 : 0.45;
+    cloudMat.color.set(daylight > 0.35 && !isOvercast ? '#f1f5f9' : '#475569');
+    for (const c of clouds) {
+      c.mesh.position.x += c.speed * dt;
+      if (c.mesh.position.x > 210) c.mesh.position.x = -210;
+    }
+
+    // Weather Rain & Wet Ground
+    const isRaining =
+      env.weather === 'light_rain' || env.weather === 'heavy_rain' || env.weather === 'thunderstorm';
+    rainPoints.visible = isRaining;
+    if (isRaining) {
+      rainPoints.position.set(dirLight.target.position.x, 0, dirLight.target.position.z);
+      const rArr = rainPoints.geometry.attributes.position.array as Float32Array;
+      const fallSpeed = env.weather === 'light_rain' ? 22 : 34;
+      for (let i = 0; i < rainCount; i++) {
+        rArr[i * 3 + 1] -= fallSpeed * dt;
+        if (rArr[i * 3 + 1] < 0) rArr[i * 3 + 1] = 30;
+      }
+      rainPoints.geometry.attributes.position.needsUpdate = true;
+    }
+
+    const targetRoughness = isRaining ? 0.32 : 0.88;
+    terrainMat.roughness += (targetRoughness - terrainMat.roughness) * 0.05;
+
+    // Water ripple
+    fallbackPbr.waterNormalMap.offset.x = time * 0.035;
+    fallbackPbr.waterNormalMap.offset.y = time * 0.02;
+    waterMesh.position.y = -2.05 + Math.sin(time * 1.4) * 0.05;
+
+    // Wind sway on trees
+    for (let i = 0; i < foliageGroups.length; i++) {
+      foliageGroups[i].rotation.z = Math.sin(time * 0.9 + i) * 0.018;
+    }
+
+    // Flying Birds & Ambient Wildlife
+    for (const b of birds) {
+      b.mixer.update(dt);
+      const ang = time * b.speed + b.phase;
+      const nx = b.cx + Math.cos(ang) * b.radius;
+      const nz = b.cz + Math.sin(ang) * b.radius;
+      b.root.position.set(nx, b.y + Math.sin(time * 0.8 + b.phase) * 1.4, nz);
+      b.root.rotation.y = -ang;
+    }
+    for (let i = 0; i < wildlife.length; i++) {
+      const w = wildlife[i];
+      w.mixer.update(dt);
+      w.yaw += Math.sin(time * 0.3 + i * 2) * dt * 0.35;
+      w.root.position.x += Math.sin(w.yaw) * 1.1 * dt;
+      w.root.position.z += Math.cos(w.yaw) * 1.1 * dt;
+      if (Math.hypot(w.root.position.x - w.homeX, w.root.position.z - w.homeZ) > 9) {
+        w.yaw = Math.atan2(w.homeX - w.root.position.x, w.homeZ - w.root.position.z);
+      }
+      w.root.position.y = getTerrainHeight(w.root.position.x, w.root.position.z);
+      w.root.rotation.y = w.yaw;
+    }
+
+    // Atmospheric particles
     const arr = particles.geometry.attributes.position.array as Float32Array;
     for (let i = 0; i < pCount; i++) {
       arr[i * 3 + 1] += Math.sin(time * 1.2 + i) * 0.007;
     }
     particles.geometry.attributes.position.needsUpdate = true;
 
-    // Region-based atmospheric fog
+    // Region + Weather Fog Blending
+    const baseKingdomFog = fogColorNight.clone().lerp(fogColorDay, daylight).lerp(fogColorSunset, sunsetFactor * 0.55);
     const targetFog =
       playerRegion === 'whispering_forest'
         ? fogColorForest
         : playerRegion === 'sunken_ruins'
         ? fogColorRuins
-        : fogColorKingdom;
+        : baseKingdomFog;
     currentFogColor.lerp(targetFog, 0.04);
     if (sc.fog instanceof THREE.FogExp2) {
       sc.fog.color.copy(currentFogColor);
-      const targetDensity =
-        playerRegion === 'whispering_forest' ? 0.011 : playerRegion === 'sunken_ruins' ? 0.015 : 0.007;
+      let targetDensity =
+        playerRegion === 'whispering_forest' ? 0.01 : playerRegion === 'sunken_ruins' ? 0.014 : 0.0048;
+      if (env.weather === 'fog') targetDensity += 0.012;
+      else if (env.weather === 'heavy_rain' || env.weather === 'thunderstorm') targetDensity += 0.005;
       sc.fog.density += (targetDensity - sc.fog.density) * 0.04;
     }
     pMat.color.set(
@@ -769,8 +1085,4 @@ export function buildFantasyWorld(scene: THREE.Scene, renderer: THREE.WebGLRende
     dirLight,
     update
   };
-}
-
-function tzCheck(z: number): number {
-  return z + 32;
 }

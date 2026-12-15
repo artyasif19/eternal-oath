@@ -1,16 +1,36 @@
 import { Socket } from 'socket.io-client';
-import { ARMORS, BOSS_DEFS, CLASSES, WEAPONS } from '../../../shared/gameData';
+import {
+  ARMORS,
+  BOOTS,
+  CLASSES,
+  GLOVES,
+  HELMETS,
+  RARITY_COLORS,
+  SHIELDS,
+  WEAPONS
+} from '../../../shared/gameData';
 import { getRegionAt, getRegionDisplayName } from '../../../shared/worldLayout';
 import {
   ArmorId,
+  BootsId,
+  GlovesId,
+  HelmetId,
   PlayerState,
   PlayerStats,
   RoomSnapshot,
+  ShieldId,
   WeaponId,
   WorldEventPacket
 } from '../../../shared/types';
 import { FloatingDamageUI, GameEngine, ProjectedLabel } from '../game/GameEngine';
 import { soundEngine } from '../audio/soundEngine';
+import {
+  detectDeviceCapabilities,
+  GraphicsQualityMode,
+  loadUserSettings,
+  saveUserSettings
+} from '../game/graphicsSettings';
+import { MobileControlsUI } from './MobileControls';
 
 export class GameHUD {
   private hudRoot: HTMLElement;
@@ -24,7 +44,9 @@ export class GameHUD {
   private isInventoryOpen = false;
   private isInviteOpen = false;
   private pointerLocked = false;
-  private invTab: 'weapons' | 'armor' | 'stats' | 'world' = 'weapons';
+  private invTab: 'weapons' | 'shields' | 'armor' | 'stats' | 'world' = 'weapons';
+  private mobileUI: MobileControlsUI | null = null;
+  private forceMobileMode: 'auto' | 'on' | 'off' = 'auto';
 
   private publicUrl: string | null = null;
   private lanUrls: string[] = [];
@@ -51,7 +73,11 @@ export class GameHUD {
     this.onLeaveGame = onLeaveGame;
 
     this.buildStaticShell();
+    this.mobileUI = new MobileControlsUI(this.hudRoot, this.engine);
+    this.updateMobileVisibility();
+    this.tryLockLandscape();
     this.fetchNetworkInfo();
+    window.addEventListener('resize', () => this.updateMobileVisibility());
 
     this.engine.onSnapshot = (snap, labels, floats, prompt) => {
       this.lastSnapshot = snap;
@@ -77,16 +103,58 @@ export class GameHUD {
         }
       }
       this.engine.setMenuState(this.isPaused || this.isInviteOpen, this.isInventoryOpen);
+      this.updateMobileVisibility();
       this.renderModals();
     };
 
     this.engine.onPointerLockChange = (locked) => {
       this.pointerLocked = locked;
       const hint = this.hudRoot.querySelector<HTMLElement>('#pointer-hint');
+      const reticle = this.hudRoot.querySelector<HTMLElement>('#center-reticle');
+      const isMobile = this.isMobileActive();
       if (hint) {
-        hint.style.display = locked || this.isPaused || this.isInventoryOpen || this.isInviteOpen ? 'none' : 'block';
+        hint.style.display = locked || isMobile || this.isPaused || this.isInventoryOpen || this.isInviteOpen ? 'none' : 'block';
+      }
+      if (reticle) {
+        reticle.style.display = !isMobile && !this.isPaused && !this.isInventoryOpen && !this.isInviteOpen ? 'block' : 'none';
       }
     };
+  }
+
+  private isMobileActive(): boolean {
+    if (this.forceMobileMode === 'on') return true;
+    if (this.forceMobileMode === 'off') return false;
+    return detectDeviceCapabilities().isMobile;
+  }
+
+  private updateMobileVisibility() {
+    const mobActive = this.isMobileActive();
+    const showMob = mobActive && !this.isPaused && !this.isInventoryOpen && !this.isInviteOpen;
+    this.mobileUI?.setVisible(showMob);
+    this.hudRoot.classList.toggle('mobile-hud-on', mobActive);
+    const rotateEl = this.hudRoot.querySelector<HTMLElement>('#rotate-overlay');
+    if (rotateEl) {
+      const isPortrait = window.innerHeight > window.innerWidth;
+      rotateEl.classList.toggle('force-rotate', mobActive && isPortrait);
+    }
+    const reticle = this.hudRoot.querySelector<HTMLElement>('#center-reticle');
+    if (reticle) {
+      reticle.style.display = !mobActive && !this.isPaused && !this.isInventoryOpen && !this.isInviteOpen ? 'block' : 'none';
+    }
+    const hint = this.hudRoot.querySelector<HTMLElement>('#pointer-hint');
+    if (hint && mobActive) hint.style.display = 'none';
+  }
+
+  private async tryLockLandscape() {
+    if (!detectDeviceCapabilities().isMobile) return;
+    try {
+      const orient = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
+      if (orient && typeof orient.lock === 'function') {
+        await orient.lock('landscape');
+      }
+    } catch {
+      // iOS Safari falls back cleanly to the CSS portrait rotate-device overlay
+    }
   }
 
   private async fetchNetworkInfo() {
@@ -158,8 +226,17 @@ export class GameHUD {
     this.hudRoot.innerHTML = `
       <div id="world-labels-layer"></div>
       <div id="floating-dmg-layer"></div>
+      <div id="center-reticle" class="center-reticle"></div>
 
-      <!-- Top Left: Room, Connection, Region -->
+      <!-- Portrait Mobile Guard -->
+      <div id="rotate-overlay" class="rotate-overlay">
+        <div class="serif" style="font-size:1.5rem;letter-spacing:0.14em;">ROTATE DEVICE TO LANDSCAPE</div>
+        <div style="color:var(--text-dim);font-size:0.9rem;max-width:300px;">
+          ETERNAL OATH requires horizontal landscape view for dual-stick combat and co-op exploration.
+        </div>
+      </div>
+
+      <!-- Top Left: Room, Connection, Region, Weather & Quest -->
       <div class="hud-top-left">
         <div class="room-pill hud-interactive">
           <span id="conn-dot" class="conn-dot"></span>
@@ -167,7 +244,14 @@ export class GameHUD {
           <span id="ping-label" style="color:var(--text-dim);">-- ms</span>
           <button id="btn-copy-invite" class="secondary-btn" style="padding:3px 9px;font-size:0.74rem;border-color:var(--gold);">Copy Invite Link</button>
         </div>
-        <div id="region-banner" class="region-pill">The Forgotten Kingdom</div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div id="region-banner" class="region-pill">The Forgotten Kingdom</div>
+          <span id="weather-pill" style="font-size:0.74rem;color:#cbd5e1;background:rgba(10,12,19,0.7);padding:2px 8px;border-radius:4px;border:1px solid rgba(255,255,255,0.12);">Morning • Sunny</span>
+        </div>
+        <div id="quest-card" class="quest-card">
+          <div style="color:var(--gold-bright);font-weight:600;">Oath of Two Souls</div>
+          <div id="quest-text" style="color:var(--text-dim);">Cross the bridge &amp; vanquish the 4 Curse Bearers (0/4)</div>
+        </div>
       </div>
 
       <!-- Top Center: Boss Health Bar -->
@@ -227,12 +311,12 @@ export class GameHUD {
       <!-- Bottom Right: Abilities, Potions, Eternal Bond & Emotes -->
       <div class="hud-bottom-right">
         <div class="ability-row">
-          <div id="slot-potion" class="slot-chip ready"><b>[H]</b> Potion<br/><span id="potion-count">4/4</span></div>
+          <div id="slot-potion" class="slot-chip ready"><b>[R]</b> Potion<br/><span id="potion-count">4/4</span></div>
           <div id="slot-special" class="slot-chip ready"><b>[Q]</b> Special<br/><span id="special-cd">Ready</span></div>
           <div id="slot-bond" class="slot-chip" style="border-color:var(--bond-violet);"><b>[B]</b> Eternal Bond<br/><span id="bond-cd">Stand Near</span></div>
         </div>
         <div style="font-size:0.72rem;color:var(--text-dim);background:var(--panel-bg);padding:4px 10px;border-radius:5px;border:1px solid rgba(255,255,255,0.1);">
-          Emotes: <b>[1]</b> Wave • <b>[2]</b> Sit • <b>[3]</b> Point • <b>[T]</b> Lock-On • <b>[Tab]</b> Inventory
+          <b>[F]</b> Lock-On • <b>[C]</b> Switch Weapon • <b>[1-3]</b> Emotes • <b>[Tab]</b> Inventory
         </div>
       </div>
 
@@ -263,18 +347,20 @@ export class GameHUD {
         ev.kind === 'door_opened' ||
         ev.kind === 'toast'
       ) {
-        this.showBanner(ev.title || 'ETERNAL OATH', ev.message || '');
+        const accent = ev.rarity ? RARITY_COLORS[ev.rarity] : undefined;
+        this.showBanner(ev.title || 'ETERNAL OATH', ev.message || '', accent);
       }
     }
   }
 
-  private showBanner(title: string, message: string) {
+  private showBanner(title: string, message: string, titleColor?: string) {
     this.activeBanner = { title, message };
     const el = this.hudRoot.querySelector<HTMLElement>('#banner-toast');
     const tEl = this.hudRoot.querySelector<HTMLElement>('#banner-title');
     const mEl = this.hudRoot.querySelector<HTMLElement>('#banner-msg');
     if (el && tEl && mEl) {
       tEl.textContent = title;
+      tEl.style.color = titleColor || 'var(--gold-bright)';
       mEl.textContent = message;
       el.style.display = 'block';
     }
@@ -300,6 +386,22 @@ export class GameHUD {
     if (dot) dot.className = this.socket.connected ? 'conn-dot' : 'conn-dot offline';
     if (pingEl && me) pingEl.textContent = `${me.pingMs} ms`;
 
+    // Weather, Time & Quest Tracker
+    if (snap.environment) {
+      const wp = this.hudRoot.querySelector('#weather-pill');
+      const phaseLabel = snap.environment.phase[0].toUpperCase() + snap.environment.phase.slice(1);
+      const weatherLabel = snap.environment.weather.replace('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      if (wp) wp.textContent = `${phaseLabel} • ${weatherLabel}`;
+    }
+    const defeatedCount = snap.bosses.filter((b) => b.defeated).length;
+    const qt = this.hudRoot.querySelector('#quest-text');
+    if (qt) {
+      const nextBoss = snap.bosses.find((b) => !b.defeated);
+      qt.textContent = nextBoss
+        ? `Defeat ${nextBoss.name} (${defeatedCount}/${snap.bosses.length} Curse Bearers)`
+        : 'All 4 Curse Bearers Vanquished — Peace Restored!';
+    }
+
     if (me) {
       const reg = getRegionAt(me.pos.x, me.pos.z);
       const regEl = this.hudRoot.querySelector('#region-banner');
@@ -311,7 +413,7 @@ export class GameHUD {
         nameLvl.textContent = `${me.appearance.name} • Lv.${me.level}${sp}`;
       }
       const xpEl = this.hudRoot.querySelector('#me-xp');
-      if (xpEl) xpEl.textContent = `XP ${me.xp}/${me.xpToNext}`;
+      if (xpEl) xpEl.innerHTML = `<span id="hud-gold">${me.gold || 0}</span> Gold • XP ${me.xp}/${me.xpToNext}`;
 
       this.setBar('#me-hp-fill', (me.hp / me.maxHp) * 100);
       this.setBar('#me-stam-fill', (me.stamina / me.maxStamina) * 100);
@@ -329,7 +431,7 @@ export class GameHUD {
       if (wepEl) wepEl.textContent = `${wep.name}${upg > 0 ? ` +${upg}` : ''}`;
 
       const shardEl = this.hudRoot.querySelector('#me-shards-label');
-      if (shardEl) shardEl.textContent = `Ember Shards: ${me.emberShards}`;
+      if (shardEl) shardEl.textContent = `Shards: ${me.emberShards}`;
 
       const potEl = this.hudRoot.querySelector('#potion-count');
       if (potEl) potEl.textContent = `${me.potions}/${me.maxPotions}`;
@@ -530,6 +632,7 @@ export class GameHUD {
       layer.querySelector('#invite-close')?.addEventListener('click', () => {
         this.isInviteOpen = false;
         this.engine.setMenuState(this.isPaused, this.isInventoryOpen);
+        this.updateMobileVisibility();
         this.renderModals();
         this.engine.requestLock();
       });
@@ -555,24 +658,92 @@ export class GameHUD {
     }
 
     if (this.isPaused) {
+      const settings = loadUserSettings();
+      const caps = detectDeviceCapabilities();
+      const qualities: Array<{ id: GraphicsQualityMode; label: string }> = [
+        { id: 'auto', label: `Auto (${caps.isMobile ? 'Mobile' : '1080p'})` },
+        { id: 'ultra', label: 'Ultra 1080p' },
+        { id: 'high', label: 'High 1080p' },
+        { id: 'medium', label: 'Medium 900p' },
+        { id: 'low', label: 'Low 720p' }
+      ];
       layer.innerHTML = `
         <div class="modal-backdrop">
-          <div class="modal-window" style="width:min(460px,90vw);text-align:center;">
+          <div class="modal-window" style="width:min(540px,94vw);text-align:center;">
             <h2 class="serif" style="margin:0;color:var(--gold-bright);letter-spacing:0.12em;">ETERNAL OATH — PAUSED</h2>
             <div style="font-size:0.84rem;color:var(--text-dim);">
               Realm Code: <strong style="color:#fff">${this.roomCode}</strong>
             </div>
+
+            <div class="class-box" style="text-align:left;display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:0.78rem;color:var(--gold-bright);text-transform:uppercase;letter-spacing:0.08em;">Graphics &amp; Resolution</div>
+              <div class="btn-row" style="flex-wrap:wrap;">
+                ${qualities
+                  .map(
+                    (q) =>
+                      `<button class="choice-btn ${settings.quality === q.id ? 'active' : ''}" data-set-quality="${q.id}" style="font-size:0.74rem;padding:6px 10px;">${q.label}</button>`
+                  )
+                  .join('')}
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+                <span style="font-size:0.78rem;color:var(--text-dim);">Mouse Sensitivity: <b id="sens-val" style="color:#fff">${settings.mouseSensitivity.toFixed(1)}x</b></span>
+                <input id="pause-sens" type="range" min="0.4" max="2.2" step="0.1" value="${settings.mouseSensitivity}" style="width:55%;" />
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:0.78rem;color:var(--text-dim);">Mobile Touch HUD:</span>
+                <div class="btn-row">
+                  <button class="choice-btn ${this.forceMobileMode === 'auto' ? 'active' : ''}" data-mobile-mode="auto" style="font-size:0.72rem;padding:4px 8px;">Auto</button>
+                  <button class="choice-btn ${this.forceMobileMode === 'on' ? 'active' : ''}" data-mobile-mode="on" style="font-size:0.72rem;padding:4px 8px;">Always On</button>
+                  <button class="choice-btn ${this.forceMobileMode === 'off' ? 'active' : ''}" data-mobile-mode="off" style="font-size:0.72rem;padding:4px 8px;">Off</button>
+                </div>
+              </div>
+            </div>
+
             <button id="pause-resume" class="primary-btn">Resume Adventure</button>
-            <button id="pause-copy" class="secondary-btn">Copy Co-Op Invitation Link</button>
-            <button id="pause-mute" class="secondary-btn">${soundEngine.muted ? 'Unmute Audio' : 'Mute Audio'}</button>
+            <div class="btn-row">
+              <button id="pause-copy" class="secondary-btn" style="flex:1;">Copy Co-Op Invite Link</button>
+              <button id="pause-mute" class="secondary-btn" style="flex:1;">${soundEngine.muted ? 'Unmute Audio' : 'Mute Audio'}</button>
+            </div>
             <button id="pause-leave" class="secondary-btn" style="border-color:#ef4444;color:#fca5a5;">Return to Character Screen</button>
           </div>
         </div>
       `;
 
+      layer.querySelectorAll<HTMLElement>('[data-set-quality]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mode = btn.dataset.setQuality as GraphicsQualityMode;
+          const cur = loadUserSettings();
+          cur.quality = mode;
+          saveUserSettings(cur);
+          this.engine.applyGraphicsProfile(mode, cur.mouseSensitivity);
+          this.renderModals();
+        });
+      });
+
+      layer.querySelector<HTMLInputElement>('#pause-sens')?.addEventListener('input', (e) => {
+        const val = parseFloat((e.target as HTMLInputElement).value);
+        const cur = loadUserSettings();
+        cur.mouseSensitivity = val;
+        saveUserSettings(cur);
+        this.engine.applyGraphicsProfile(cur.quality, val);
+        const lbl = layer.querySelector('#sens-val');
+        if (lbl) lbl.textContent = `${val.toFixed(1)}x`;
+      });
+
+      layer.querySelectorAll<HTMLElement>('[data-mobile-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.forceMobileMode = btn.dataset.mobileMode as 'auto' | 'on' | 'off';
+          this.updateMobileVisibility();
+          this.renderModals();
+        });
+      });
+
       layer.querySelector('#pause-resume')?.addEventListener('click', () => {
         this.isPaused = false;
         this.engine.setMenuState(false, false);
+        this.updateMobileVisibility();
         this.renderModals();
         this.engine.requestLock();
       });
@@ -602,15 +773,16 @@ export class GameHUD {
               <div>
                 <h2 class="serif" style="margin:0;color:var(--gold-bright);">EQUIPMENT &amp; ASCENSION</h2>
                 <div style="font-size:0.8rem;color:var(--text-dim);">
-                  Level ${me.level} • Skill Points: <b style="color:var(--gold-bright)">${me.skillPoints}</b> • Ember Shards: <b style="color:#fb923c">${me.emberShards}</b>
+                  Level ${me.level} • Skill Points: <b style="color:var(--gold-bright)">${me.skillPoints}</b> • Ember Shards: <b style="color:#fb923c">${me.emberShards}</b> • Gold: <b style="color:#facc15">${me.gold || 0}</b>
                 </div>
               </div>
               <button id="inv-close" class="secondary-btn">Close [Tab]</button>
             </div>
 
-            <div class="btn-row">
+            <div class="btn-row" style="flex-wrap:wrap;">
               <button class="choice-btn ${this.invTab === 'weapons' ? 'active' : ''}" data-invtab="weapons">Weapons &amp; Forge</button>
-              <button class="choice-btn ${this.invTab === 'armor' ? 'active' : ''}" data-invtab="armor">Armor Collection</button>
+              <button class="choice-btn ${this.invTab === 'shields' ? 'active' : ''}" data-invtab="shields">Shields</button>
+              <button class="choice-btn ${this.invTab === 'armor' ? 'active' : ''}" data-invtab="armor">Armor &amp; Gear</button>
               <button class="choice-btn ${this.invTab === 'stats' ? 'active' : ''}" data-invtab="stats">Attributes (${me.skillPoints})</button>
               <button class="choice-btn ${this.invTab === 'world' ? 'active' : ''}" data-invtab="world">Bosses &amp; Shrines</button>
             </div>
@@ -623,6 +795,7 @@ export class GameHUD {
       layer.querySelector('#inv-close')?.addEventListener('click', () => {
         this.isInventoryOpen = false;
         this.engine.setMenuState(false, false);
+        this.updateMobileVisibility();
         this.renderModals();
         this.engine.requestLock();
       });
@@ -644,9 +817,33 @@ export class GameHUD {
           setTimeout(() => this.renderModals(), 120);
         });
       });
+      layer.querySelectorAll<HTMLElement>('[data-equip-shield]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.socket.emit('equip_item', { kind: 'shield', itemId: btn.dataset.equipShield });
+          setTimeout(() => this.renderModals(), 120);
+        });
+      });
+      layer.querySelectorAll<HTMLElement>('[data-equip-helmet]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.socket.emit('equip_item', { kind: 'helmet', itemId: btn.dataset.equipHelmet });
+          setTimeout(() => this.renderModals(), 120);
+        });
+      });
       layer.querySelectorAll<HTMLElement>('[data-equip-armor]').forEach((btn) => {
         btn.addEventListener('click', () => {
           this.socket.emit('equip_item', { kind: 'armor', itemId: btn.dataset.equipArmor });
+          setTimeout(() => this.renderModals(), 120);
+        });
+      });
+      layer.querySelectorAll<HTMLElement>('[data-equip-gloves]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.socket.emit('equip_item', { kind: 'gloves', itemId: btn.dataset.equipGloves });
+          setTimeout(() => this.renderModals(), 120);
+        });
+      });
+      layer.querySelectorAll<HTMLElement>('[data-equip-boots]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.socket.emit('equip_item', { kind: 'boots', itemId: btn.dataset.equipBoots });
           setTimeout(() => this.renderModals(), 120);
         });
       });
@@ -670,11 +867,15 @@ export class GameHUD {
               const equipped = me.equippedWeapon === wid;
               const plus = me.weaponUpgrades[wid] || 0;
               const upgCost = plus + 1;
+              const rColor = RARITY_COLORS[w.rarity] || '#d1d5db';
               return `
-                <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};">
-                  <strong style="color:var(--gold-bright);">${w.name}${plus > 0 ? ` +${plus}` : ''}</strong>
+                <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};border-color:${unlocked ? rColor : 'var(--border)'};">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <strong style="color:${rColor};">${w.name}${plus > 0 ? ` +${plus}` : ''}</strong>
+                    <span style="font-size:0.65rem;text-transform:uppercase;color:${rColor};border:1px solid ${rColor};padding:1px 5px;border-radius:4px;">${w.rarity}</span>
+                  </div>
                   <span style="color:var(--text-dim);font-size:0.76rem;">${w.description}</span>
-                  <div>Base DMG: <b>${w.baseDamage + plus * 8}</b> • Scales: <b>${w.scalingStat.toUpperCase()}</b></div>
+                  <div>DMG: <b>${w.baseDamage + plus * 8}</b> • Reach: <b>${w.range.toFixed(1)}m</b> • <b>${w.scalingStat.toUpperCase()}</b></div>
                   ${
                     unlocked
                       ? `<div class="btn-row" style="margin-top:4px;">
@@ -693,23 +894,28 @@ export class GameHUD {
       `;
     }
 
-    if (this.invTab === 'armor') {
+    if (this.invTab === 'shields') {
+      const unlockedList = me.unlockedShields || ['none'];
       return `
         <div class="inv-grid">
-          ${(Object.keys(ARMORS) as ArmorId[])
-            .map((aid) => {
-              const a = ARMORS[aid];
-              const unlocked = me.unlockedArmors.includes(aid);
-              const equipped = me.equippedArmor === aid;
+          ${(Object.keys(SHIELDS) as ShieldId[])
+            .map((sid) => {
+              const s = SHIELDS[sid];
+              const unlocked = sid === 'none' || unlockedList.includes(sid);
+              const equipped = (me.equippedShield || 'none') === sid;
+              const rColor = RARITY_COLORS[s.rarity] || '#d1d5db';
               return `
-                <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};">
-                  <strong style="color:var(--gold-bright);">${a.name}</strong>
-                  <span style="color:var(--text-dim);font-size:0.76rem;">${a.description}</span>
-                  <div>Defense: <b>${a.defense}</b> • Poise: <b>${a.poiseBonus}</b></div>
+                <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};border-color:${unlocked ? rColor : 'var(--border)'};">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <strong style="color:${rColor};">${s.name}</strong>
+                    <span style="font-size:0.65rem;text-transform:uppercase;color:${rColor};border:1px solid ${rColor};padding:1px 5px;border-radius:4px;">${s.rarity}</span>
+                  </div>
+                  <span style="color:var(--text-dim);font-size:0.76rem;">${s.description}</span>
+                  <div>Block: <b>${Math.round(s.blockMitigation * 100)}%</b> • Parry: <b>${Math.round(s.parryWindowSec * 1000)}ms</b></div>
                   ${
                     unlocked
-                      ? `<button class="secondary-btn" data-equip-armor="${aid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
-                      : '<span style="color:#9ca3af;">Locked — Found in world</span>'
+                      ? `<button class="secondary-btn" data-equip-shield="${sid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
+                      : '<span style="color:#9ca3af;">Locked — Found in crates &amp; chests</span>'
                   }
                 </div>
               `;
@@ -717,6 +923,99 @@ export class GameHUD {
             .join('')}
         </div>
       `;
+    }
+
+    if (this.invTab === 'armor') {
+      const helmetsHtml = (Object.keys(HELMETS) as HelmetId[])
+        .map((hid) => {
+          const h = HELMETS[hid];
+          const unlocked = hid === 'none' || (me.unlockedHelmets || ['none']).includes(hid);
+          const equipped = (me.equippedHelmet || 'none') === hid;
+          const rColor = RARITY_COLORS[h.rarity] || '#d1d5db';
+          return `
+            <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};border-color:${unlocked ? rColor : 'var(--border)'};">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="color:${rColor};">[Helm] ${h.name}</strong>
+                <span style="font-size:0.65rem;text-transform:uppercase;color:${rColor};">${h.rarity}</span>
+              </div>
+              <div>Defense: <b>+${h.defense}</b></div>
+              ${
+                unlocked
+                  ? `<button class="secondary-btn" data-equip-helmet="${hid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
+                  : '<span style="color:#9ca3af;">Locked — Found in chests</span>'
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      const armorsHtml = (Object.keys(ARMORS) as ArmorId[])
+        .map((aid) => {
+          const a = ARMORS[aid];
+          const unlocked = me.unlockedArmors.includes(aid);
+          const equipped = me.equippedArmor === aid;
+          return `
+            <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};">
+              <strong style="color:var(--gold-bright);">[Chest] ${a.name}</strong>
+              <span style="color:var(--text-dim);font-size:0.76rem;">${a.description}</span>
+              <div>Defense: <b>${a.defense}</b> • Poise: <b>${a.poiseBonus}</b></div>
+              ${
+                unlocked
+                  ? `<button class="secondary-btn" data-equip-armor="${aid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
+                  : '<span style="color:#9ca3af;">Locked — Found in world</span>'
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      const glovesHtml = (Object.keys(GLOVES) as GlovesId[])
+        .map((gid) => {
+          const g = GLOVES[gid];
+          const unlocked = (me.unlockedGloves || ['leather_gloves']).includes(gid);
+          const equipped = (me.equippedGloves || 'leather_gloves') === gid;
+          const rColor = RARITY_COLORS[g.rarity] || '#d1d5db';
+          return `
+            <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};border-color:${unlocked ? rColor : 'var(--border)'};">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="color:${rColor};">[Gloves] ${g.name}</strong>
+                <span style="font-size:0.65rem;text-transform:uppercase;color:${rColor};">${g.rarity}</span>
+              </div>
+              <div>Defense: <b>+${g.defense}</b></div>
+              ${
+                unlocked
+                  ? `<button class="secondary-btn" data-equip-gloves="${gid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
+                  : '<span style="color:#9ca3af;">Locked — Found in chests</span>'
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      const bootsHtml = (Object.keys(BOOTS) as BootsId[])
+        .map((bid) => {
+          const b = BOOTS[bid];
+          const unlocked = (me.unlockedBoots || ['traveler_boots']).includes(bid);
+          const equipped = (me.equippedBoots || 'traveler_boots') === bid;
+          const rColor = RARITY_COLORS[b.rarity] || '#d1d5db';
+          return `
+            <div class="inv-item ${equipped ? 'equipped' : ''}" style="opacity:${unlocked ? 1 : 0.45};border-color:${unlocked ? rColor : 'var(--border)'};">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="color:${rColor};">[Boots] ${b.name}</strong>
+                <span style="font-size:0.65rem;text-transform:uppercase;color:${rColor};">${b.rarity}</span>
+              </div>
+              <div>Defense: <b>+${b.defense}</b></div>
+              ${
+                unlocked
+                  ? `<button class="secondary-btn" data-equip-boots="${bid}" ${equipped ? 'disabled' : ''}>${equipped ? 'Equipped' : 'Equip'}</button>`
+                  : '<span style="color:#9ca3af;">Locked — Found in chests</span>'
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      return `<div class="inv-grid">${helmetsHtml}${armorsHtml}${glovesHtml}${bootsHtml}</div>`;
     }
 
     if (this.invTab === 'stats') {

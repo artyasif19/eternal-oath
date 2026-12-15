@@ -267,7 +267,7 @@ io.on('connection', (socket) => {
     boundRoom?.handleEmote(socket.id, payload.emote);
   });
 
-  socket.on('equip_item', (payload: { kind: 'weapon' | 'armor'; itemId: string }) => {
+  socket.on('equip_item', (payload: { kind: 'weapon' | 'shield' | 'helmet' | 'armor' | 'gloves' | 'boots'; itemId: string }) => {
     boundRoom?.handleEquipItem(socket.id, payload.kind, payload.itemId);
   });
 

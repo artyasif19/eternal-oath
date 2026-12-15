@@ -2,14 +2,34 @@ export type Gender = 'male' | 'female';
 
 export type ClassId = 'knight' | 'warrior' | 'mage' | 'assassin';
 
+export type BodyBuild = 'slender' | 'balanced' | 'broad';
+
+export type LootRarity = 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary';
+
 export type WeaponId =
   | 'longsword'
+  | 'katana'
   | 'greatsword'
+  | 'spear'
   | 'twin_daggers'
+  | 'war_axe'
   | 'magic_staff'
   | 'moonlit_blade'
   | 'abyssal_halberd'
   | 'sunfire_staff';
+
+export type ShieldId =
+  | 'none'
+  | 'wooden_shield'
+  | 'iron_shield'
+  | 'knight_shield'
+  | 'tower_shield';
+
+export type HelmetId =
+  | 'none'
+  | 'iron_helm'
+  | 'knight_helm'
+  | 'royal_crown';
 
 export type ArmorId =
   | 'oathkeeper'
@@ -17,6 +37,9 @@ export type ArmorId =
   | 'royal_vestments'
   | 'shadow_silk'
   | 'ashen_plate';
+
+export type GlovesId = 'leather_gloves' | 'iron_gauntlets' | 'royal_cuffs';
+export type BootsId = 'traveler_boots' | 'steel_greaves' | 'shadow_treads';
 
 export type RegionId = 'forgotten_kingdom' | 'whispering_forest' | 'sunken_ruins';
 
@@ -26,7 +49,11 @@ export type EnemyType =
   | 'shadow_wolf'
   | 'giant_spider'
   | 'corrupted_soldier'
-  | 'forest_monster';
+  | 'forest_monster'
+  | 'orc'
+  | 'troll'
+  | 'soul_wraith'
+  | 'ghost';
 
 export type BossId =
   | 'ashen_warden'
@@ -40,13 +67,16 @@ export type AnimState =
   | 'run'
   | 'sprint'
   | 'jump'
+  | 'fall'
   | 'dodge'
   | 'attack1'
   | 'attack2'
   | 'attack3'
   | 'heavy'
+  | 'charged'
   | 'special'
   | 'block'
+  | 'parry'
   | 'cast'
   | 'hit'
   | 'downed'
@@ -55,6 +85,25 @@ export type AnimState =
   | 'emote_wave'
   | 'emote_sit'
   | 'emote_point';
+
+export type WeatherType =
+  | 'sunny'
+  | 'cloudy'
+  | 'overcast'
+  | 'light_rain'
+  | 'heavy_rain'
+  | 'fog'
+  | 'thunderstorm';
+
+export type TimePhase = 'sunrise' | 'morning' | 'afternoon' | 'sunset' | 'night';
+
+export interface WorldEnvironmentState {
+  timeOfDay: number; // 0..1 (0.25 = sunrise, 0.5 = noon, 0.75 = sunset, 0.0/1.0 = midnight)
+  phase: TimePhase;
+  weather: WeatherType;
+  weatherTimer: number;
+  lightningFlash: number;
+}
 
 export interface Vec3 {
   x: number;
@@ -69,8 +118,14 @@ export interface CharacterAppearance {
   hairColor: string;
   skinTone: string;
   facePreset: number; // 0..3
+  eyeShape?: number; // 0..2
+  eyeColor?: string;
+  facialHair?: number; // 0..3
+  bodyBuild?: BodyBuild;
   armorPreset: ArmorId;
   classId: ClassId;
+  startingWeapon?: WeaponId;
+  startingShield?: ShieldId;
 }
 
 export interface PlayerStats {
@@ -103,16 +158,26 @@ export interface PlayerState {
   xp: number;
   xpToNext: number;
   skillPoints: number;
+  gold: number;
   stats: PlayerStats;
   equippedWeapon: WeaponId;
+  equippedShield: ShieldId;
+  equippedHelmet: HelmetId;
   equippedArmor: ArmorId;
+  equippedGloves: GlovesId;
+  equippedBoots: BootsId;
   unlockedWeapons: WeaponId[];
+  unlockedShields: ShieldId[];
+  unlockedHelmets: HelmetId[];
   unlockedArmors: ArmorId[];
+  unlockedGloves: GlovesId[];
+  unlockedBoots: BootsId[];
   weaponUpgrades: Record<string, number>;
   potions: number;
   maxPotions: number;
   emberShards: number;
   blocking: boolean;
+  blockStartedAt: number;
   iFrames: number;
   specialCooldown: number;
   eternalBondTimer: number;
@@ -125,7 +190,17 @@ export interface PlayerState {
   pingMs: number;
 }
 
-export type EnemyAIState = 'patrol' | 'chase' | 'windup' | 'attack' | 'recover' | 'staggered' | 'dead';
+export type EnemyAIState =
+  | 'idle'
+  | 'patrol'
+  | 'detect'
+  | 'chase'
+  | 'windup'
+  | 'attack'
+  | 'recover'
+  | 'staggered'
+  | 'retreat'
+  | 'dead';
 
 export interface EnemyState {
   id: string;
@@ -142,6 +217,9 @@ export interface EnemyState {
   stateTimer: number;
   targetPlayerId: string | null;
   attackKind: 'melee' | 'lunge' | 'ranged';
+  attackVariant: number;
+  invisibleTimer: number;
+  blocking: boolean;
   respawnTimer: number;
 }
 
@@ -188,13 +266,16 @@ export interface ShrineState {
 
 export interface ChestState {
   id: string;
+  kind: 'chest' | 'crate';
+  rarity: LootRarity;
   region: RegionId;
   pos: Vec3;
   yaw: number;
   opened: boolean;
-  rewardType: 'weapon' | 'armor' | 'shards' | 'potion_upgrade';
+  rewardType: 'weapon' | 'shield' | 'helmet' | 'armor' | 'gloves' | 'boots' | 'shards' | 'potion_upgrade' | 'gold';
   rewardId: string;
   rewardLabel: string;
+  goldBonus?: number;
 }
 
 export interface CollectibleState {
@@ -234,7 +315,17 @@ export interface ProjectileState {
   id: string;
   ownerId: string;
   isEnemy: boolean;
-  kind: 'astral_bolt' | 'astral_comet' | 'shadow_orb' | 'fire_wave' | 'venom_spit' | 'lunar_arc';
+  kind:
+    | 'astral_bolt'
+    | 'astral_comet'
+    | 'shadow_orb'
+    | 'fire_wave'
+    | 'venom_spit'
+    | 'web_shot'
+    | 'boulder_throw'
+    | 'soul_bolt'
+    | 'ghost_wisp'
+    | 'lunar_arc';
   pos: Vec3;
   vel: Vec3;
   radius: number;
@@ -257,10 +348,12 @@ export interface WorldEventPacket {
     | 'trap_burst'
     | 'critical_hit'
     | 'lore_discovered'
+    | 'knockback'
     | 'toast';
   pos?: Vec3;
   targetId?: string;
   value?: number;
+  rarity?: LootRarity;
   isCrit?: boolean;
   isHeal?: boolean;
   title?: string;
@@ -270,6 +363,7 @@ export interface WorldEventPacket {
 export interface RoomSnapshot {
   roomCode: string;
   serverTime: number;
+  environment: WorldEnvironmentState;
   players: PlayerState[];
   enemies: EnemyState[];
   bosses: BossState[];
@@ -294,9 +388,11 @@ export interface PlayerMoveInput {
 export type CombatActionType =
   | 'light_attack'
   | 'heavy_attack'
+  | 'charged_attack'
   | 'dodge'
   | 'special_ability'
   | 'use_potion'
-  | 'eternal_bond';
+  | 'eternal_bond'
+  | 'cycle_weapon';
 
 export type EmoteType = 'wave' | 'sit' | 'point';

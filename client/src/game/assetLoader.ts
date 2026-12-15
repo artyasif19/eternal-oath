@@ -12,31 +12,42 @@ export interface LoadedAsset {
 }
 
 const MODEL_MANIFEST: Record<string, string> = {
-  // Humanoid Players
+  // Humanoid Players & Orc/Troll Rigs
   char_q_knight: '/models/chars/q_knight.glb',
   char_q_man_adv: '/models/chars/q_man_adv.glb',
   char_q_man_king: '/models/chars/q_man_king.glb',
   char_q_woman_med: '/models/chars/q_woman_med.glb',
   char_q_woman_soldier: '/models/chars/q_woman_soldier.glb',
   char_q_woman_witch: '/models/chars/q_woman_witch.glb',
+  char_kk_barbarian: '/models/chars/kk_barbarian.glb',
   anim_source_kk: '/models/chars/kk_knight.glb',
 
-  // Enemies & Bosses
+  // Enemies, Bosses & Wildlife
   enemy_wolf: '/models/enemies/q_wolf.glb',
   enemy_spider: '/models/enemies/q_spider.glb',
   enemy_stag: '/models/enemies/q_stag.glb',
   enemy_skel_war: '/models/enemies/kk_skel_war.glb',
   enemy_skel_mage: '/models/enemies/kk_skel_mage.glb',
   enemy_skel_min: '/models/enemies/kk_skel_min.glb',
+  wild_deer: '/models/wildlife/deer.glb',
+  wild_fox: '/models/wildlife/fox.glb',
+  wild_bird: '/models/wildlife/bird.glb',
 
-  // Weapons & Shields
+  // Weapons, Shields & Helmets
   wep_sword: '/models/weapons/sword.glb',
+  wep_katana: '/models/weapons/katana.glb',
   wep_greatsword: '/models/weapons/greatsword.glb',
   wep_dagger: '/models/weapons/dagger.glb',
   wep_halberd: '/models/weapons/halberd.glb',
   wep_moon_sword: '/models/weapons/moon_sword.glb',
   wep_shield: '/models/weapons/shield.glb',
+  wep_shield_wood: '/models/weapons/shield_wood.glb',
+  wep_shield_iron: '/models/weapons/shield_iron.glb',
+  wep_shield_tower: '/models/weapons/shield_tower.glb',
   wep_axe_double: '/models/weapons/axe_double.glb',
+  wep_club: '/models/weapons/club.glb',
+  wep_helmet_1: '/models/weapons/helmet_1.glb',
+  wep_helmet_2: '/models/weapons/helmet_2.glb',
   wep_staff_gem: '/models/weapons/staff_book.glb',
   wep_staff_sun: '/models/weapons/staff_sun.glb',
 
@@ -54,6 +65,8 @@ const MODEL_MANIFEST: Record<string, string> = {
   env_grass_2: '/models/env/grass_2.glb',
   env_flowers: '/models/env/flowers.glb',
   env_plant_1: '/models/env/plant_1.glb',
+  env_plant_2: '/models/env/plant_2.glb',
+  env_plant_3: '/models/env/plant_3.glb',
   env_stump_moss: '/models/env/stump_moss.glb',
   env_log_moss: '/models/env/log_moss.glb',
   env_rock_1: '/models/env/rock_1.glb',
@@ -69,6 +82,9 @@ const MODEL_MANIFEST: Record<string, string> = {
   env_house_2: '/models/env/house_2.glb',
   env_house_3: '/models/env/house_3.glb',
   env_inn: '/models/env/inn.glb',
+  env_blacksmith: '/models/env/blacksmith.glb',
+  env_market_stall: '/models/env/market_stall.glb',
+  env_mill: '/models/env/mill.glb',
   env_well: '/models/env/well.glb',
   env_bell_tower: '/models/env/bell_tower.glb',
   env_tower_large: '/models/env/tower_large.glb',
@@ -92,10 +108,23 @@ const MODEL_MANIFEST: Record<string, string> = {
   prop_cart: '/models/props/cart.glb',
   prop_bonfire: '/models/props/bonfire.glb',
   prop_fence: '/models/props/fence.glb',
+  prop_haystack: '/models/props/haystack.glb',
+  prop_bench: '/models/props/bench.glb',
+  prop_table: '/models/props/table.glb',
+  prop_chair: '/models/props/chair.glb',
   prop_scroll: '/models/props/scroll.glb',
   prop_skull: '/models/props/skull.glb',
   prop_crown: '/models/props/crown.glb',
   prop_gravestone: '/models/props/gravestone.glb'
+};
+
+const TEXTURE_MANIFEST: Record<string, { url: string; srgb: boolean }> = {
+  tex_grass_diff: { url: '/textures/grass_diff_1k.jpg', srgb: true },
+  tex_grass_nor: { url: '/textures/grass_nor_gl_1k.jpg', srgb: false },
+  tex_grass_rough: { url: '/textures/grass_rough_1k.jpg', srgb: false },
+  tex_cobble_diff: { url: '/textures/cobble_diff_1k.jpg', srgb: true },
+  tex_cobble_nor: { url: '/textures/cobble_nor_gl_1k.jpg', srgb: false },
+  tex_cobble_rough: { url: '/textures/cobble_rough_1k.jpg', srgb: false }
 };
 
 export type ModelKey = keyof typeof MODEL_MANIFEST;
@@ -103,7 +132,9 @@ export type ModelKey = keyof typeof MODEL_MANIFEST;
 class AssetManager {
   private gltfLoader = new GLTFLoader();
   private rgbeLoader = new RGBELoader();
+  private texLoader = new THREE.TextureLoader();
   private cache = new Map<string, LoadedAsset>();
+  private texCache = new Map<string, THREE.Texture>();
   private retargetCache = new Map<string, Partial<Record<AnimState, THREE.AnimationClip>>>();
   private hdrTexture: THREE.DataTexture | null = null;
   private loadingPromise: Promise<void> | null = null;
@@ -112,7 +143,8 @@ class AssetManager {
     if (this.loadingPromise) return this.loadingPromise;
 
     const entries = Object.entries(MODEL_MANIFEST);
-    const total = entries.length + 1;
+    const texEntries = Object.entries(TEXTURE_MANIFEST);
+    const total = entries.length + texEntries.length + 1;
     let done = 0;
 
     const tick = () => {
@@ -145,6 +177,30 @@ class AssetManager {
       }
     });
 
+    for (const [key, cfg] of texEntries) {
+      tasks.push(
+        new Promise<void>((res) => {
+          this.texLoader.load(
+            cfg.url,
+            (tex) => {
+              tex.wrapS = THREE.RepeatWrapping;
+              tex.wrapT = THREE.RepeatWrapping;
+              if (cfg.srgb) tex.colorSpace = THREE.SRGBColorSpace;
+              this.texCache.set(key, tex);
+              tick();
+              res();
+            },
+            undefined,
+            (err) => {
+              console.warn(`[AssetManager] Texture warning "${key}":`, err);
+              tick();
+              res();
+            }
+          );
+        })
+      );
+    }
+
     tasks.push(
       new Promise<void>((res) => {
         this.rgbeLoader.load(
@@ -171,6 +227,10 @@ class AssetManager {
 
   public getHDRI(): THREE.DataTexture | null {
     return this.hdrTexture;
+  }
+
+  public getTexture(key: string): THREE.Texture | undefined {
+    return this.texCache.get(key);
   }
 
   public getAsset(key: string): LoadedAsset | undefined {
@@ -303,13 +363,16 @@ class AssetManager {
       run: fromQk('Run', 'run'),
       sprint: fromKk('Running_B', 'sprint') || fromQk('Run', 'sprint'),
       jump: fromQk('Jump', 'jump'),
+      fall: fromKk('Jump_Idle', 'fall') || fromQk('Jump', 'fall'),
       dodge: fromQk('Roll_sword', 'dodge') || fromQk('Roll', 'dodge'),
       attack1: fromKk('1H_Melee_Attack_Slice_Diagonal', 'attack1') || fromQk('Run_swordAttack', 'attack1'),
       attack2: fromKk('1H_Melee_Attack_Slice_Horizontal', 'attack2') || fromQk('Run_swordAttack', 'attack2'),
       attack3: fromKk('1H_Melee_Attack_Chop', 'attack3') || fromQk('swordAttackJump', 'attack3'),
       heavy: fromKk('2H_Melee_Attack_Chop', 'heavy') || fromQk('swordAttackJump', 'heavy'),
+      charged: fromKk('2H_Melee_Attack_Spinning', 'charged') || fromKk('2H_Melee_Attack_Chop', 'charged'),
       special: fromKk('2H_Melee_Attack_Spin', 'special') || fromQk('swordAttackJump', 'special'),
       block: fromKk('Block', 'block'),
+      parry: fromKk('Block_Attack', 'parry') || fromKk('Block_Hit', 'parry'),
       cast: fromKk('Spellcast_Shoot', 'cast'),
       hit: fromKk('Hit_A', 'hit'),
       downed: fromKk('Lie_Idle', 'downed') || fromQk('Death', 'downed'),

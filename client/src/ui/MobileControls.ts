@@ -1,0 +1,201 @@
+import { GameEngine } from '../game/GameEngine';
+import { soundEngine } from '../audio/soundEngine';
+
+export class MobileControlsUI {
+  private root: HTMLElement;
+  private engine: GameEngine;
+  private joyPointerId: number | null = null;
+  private camPointerId: number | null = null;
+  private camLastX = 0;
+  private camLastY = 0;
+  private sprintActive = false;
+
+  constructor(hudRoot: HTMLElement, engine: GameEngine) {
+    this.engine = engine;
+    this.root = document.createElement('div');
+    this.root.className = 'mobile-controls-layer';
+    hudRoot.appendChild(this.root);
+    this.render();
+    this.bindEvents();
+  }
+
+  public setVisible(visible: boolean) {
+    this.root.style.display = visible ? 'block' : 'none';
+  }
+
+  private render() {
+    this.root.innerHTML = `
+      <!-- Right-Side Camera Drag Zone -->
+      <div id="mob-cam-zone" class="mob-cam-zone"></div>
+
+      <!-- Left Virtual Thumbstick & Sprint -->
+      <div class="mob-left-cluster">
+        <button id="mob-sprint" class="mob-pill-btn">SPRINT</button>
+        <div id="mob-joy-base" class="mob-joy-base">
+          <div id="mob-joy-knob" class="mob-joy-knob"></div>
+        </div>
+      </div>
+
+      <!-- Right Action Buttons -->
+      <div class="mob-right-cluster">
+        <div class="mob-utility-row">
+          <button id="mob-lock" class="mob-mini-btn">LOCK</button>
+          <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);">ACT [E]</button>
+          <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;">HEAL</button>
+          <button id="mob-inv" class="mob-mini-btn">GEAR</button>
+          <button id="mob-pause" class="mob-mini-btn">MENU</button>
+        </div>
+
+        <div class="mob-combat-pad">
+          <button id="mob-bond" class="mob-action-btn mob-sm" style="border-color:var(--bond-violet);">BOND</button>
+          <button id="mob-special" class="mob-action-btn mob-sm" style="border-color:#60a5fa;">SPEC</button>
+          <button id="mob-block" class="mob-action-btn mob-sm">BLOCK</button>
+          <button id="mob-dodge" class="mob-action-btn mob-md">DODGE</button>
+          <button id="mob-heavy" class="mob-action-btn mob-md" style="border-color:#fb923c;">HEAVY</button>
+          <button id="mob-attack" class="mob-action-btn mob-lg" aria-label="Sword Attack">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14.5 17.5L3 6V3h3l11.5 11.5"/>
+              <path d="M13 19l6-6"/>
+              <path d="M16 16l4 4"/>
+              <path d="M19 21l2-2"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindEvents() {
+    const joyBase = this.root.querySelector<HTMLElement>('#mob-joy-base')!;
+    const joyKnob = this.root.querySelector<HTMLElement>('#mob-joy-knob')!;
+    const camZone = this.root.querySelector<HTMLElement>('#mob-cam-zone')!;
+
+    const updateJoy = (clientX: number, clientY: number) => {
+      const rect = joyBase.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width * 0.42;
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) {
+        dx = (dx / dist) * maxR;
+        dy = (dy / dist) * maxR;
+      }
+      joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+      this.engine.setMobileMove(dx / maxR, dy / maxR, this.sprintActive);
+    };
+
+    joyBase.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      soundEngine.unlock();
+      this.joyPointerId = e.pointerId;
+      joyBase.setPointerCapture(e.pointerId);
+      updateJoy(e.clientX, e.clientY);
+    });
+
+    joyBase.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.joyPointerId) return;
+      updateJoy(e.clientX, e.clientY);
+    });
+
+    const resetJoy = (e: PointerEvent) => {
+      if (e.pointerId !== this.joyPointerId) return;
+      this.joyPointerId = null;
+      joyKnob.style.transform = 'translate(0px, 0px)';
+      this.engine.setMobileMove(0, 0, this.sprintActive);
+    };
+    joyBase.addEventListener('pointerup', resetJoy);
+    joyBase.addEventListener('pointercancel', resetJoy);
+
+    // Camera Drag Area (Multitouch independent)
+    camZone.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      soundEngine.unlock();
+      if (this.camPointerId === null) {
+        this.camPointerId = e.pointerId;
+        this.camLastX = e.clientX;
+        this.camLastY = e.clientY;
+        camZone.setPointerCapture(e.pointerId);
+      }
+    });
+    camZone.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.camPointerId) return;
+      const dx = e.clientX - this.camLastX;
+      const dy = e.clientY - this.camLastY;
+      this.camLastX = e.clientX;
+      this.camLastY = e.clientY;
+      this.engine.addMobileCameraDelta(dx, dy);
+    });
+    const resetCam = (e: PointerEvent) => {
+      if (e.pointerId === this.camPointerId) this.camPointerId = null;
+    };
+    camZone.addEventListener('pointerup', resetCam);
+    camZone.addEventListener('pointercancel', resetCam);
+
+    // Sprint Toggle
+    const sprintBtn = this.root.querySelector<HTMLElement>('#mob-sprint')!;
+    sprintBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.sprintActive = !this.sprintActive;
+      sprintBtn.classList.toggle('active', this.sprintActive);
+    });
+
+    // Combat & Utility Buttons
+    const bindTap = (sel: string, fn: () => void) => {
+      this.root.querySelector(sel)?.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        soundEngine.unlock();
+        fn();
+      });
+    };
+
+    bindTap('#mob-attack', () => {
+      this.engine.triggerCombatAction('light_attack');
+      soundEngine.playSwing(false);
+    });
+    bindTap('#mob-heavy', () => {
+      this.engine.triggerCombatAction('heavy_attack');
+      soundEngine.playSwing(true);
+    });
+    bindTap('#mob-dodge', () => {
+      this.engine.triggerCombatAction('dodge');
+      soundEngine.playDodge();
+    });
+    bindTap('#mob-special', () => {
+      this.engine.triggerCombatAction('special_ability');
+      soundEngine.playCast();
+    });
+    bindTap('#mob-bond', () => {
+      this.engine.triggerCombatAction('eternal_bond');
+    });
+    bindTap('#mob-heal', () => {
+      this.engine.triggerCombatAction('use_potion');
+    });
+    bindTap('#mob-interact', () => {
+      this.engine.sendInteract();
+    });
+    bindTap('#mob-lock', () => {
+      this.engine.toggleLockOnPublic();
+    });
+    bindTap('#mob-inv', () => {
+      this.engine.onMenuToggle?.('inventory');
+    });
+    bindTap('#mob-pause', () => {
+      this.engine.onMenuToggle?.('pause');
+    });
+
+    const blockBtn = this.root.querySelector<HTMLElement>('#mob-block')!;
+    blockBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.engine.setMobileBlocking(true);
+      blockBtn.classList.add('active');
+    });
+    const endBlock = () => {
+      this.engine.setMobileBlocking(false);
+      blockBtn.classList.remove('active');
+    };
+    blockBtn.addEventListener('pointerup', endBlock);
+    blockBtn.addEventListener('pointercancel', endBlock);
+  }
+}

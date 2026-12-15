@@ -15,11 +15,17 @@ import {
 } from '../../../shared/types';
 import { getRegionAt, getTerrainHeight, resolveWorldCollisions } from '../../../shared/worldLayout';
 import { WEAPONS } from '../../../shared/gameData';
-import { createCharacterRig, equipRigWeapon, HumanoidRig, updateHumanoidAnimation } from './characterMesh';
+import { createCharacterRig, equipRigGear, HumanoidRig, updateHumanoidAnimation } from './characterMesh';
 import { animateBossVisual, animateEnemyVisual, createBossVisual, createEnemyVisual, CreatureVisual } from './enemyMesh';
 import { buildFantasyWorld, WorldHandles } from './worldBuilder';
 import { VFXManager } from './vfx';
 import { soundEngine } from '../audio/soundEngine';
+import {
+  GraphicsQualityMode,
+  loadUserSettings,
+  ResolvedGraphicsProfile,
+  resolveGraphicsProfile
+} from './graphicsSettings';
 
 export interface ProjectedLabel {
   id: string;
@@ -87,7 +93,18 @@ export class GameEngine {
   private mouseDragRotating = false;
   private rightMouseDownTime = 0;
   private rightMouseHeld = false;
+  private leftMouseDownTime = 0;
+  private leftMouseHeld = false;
   private jumpQueued = false;
+
+  // Mobile Touch Inputs
+  private mobileMoveX = 0;
+  private mobileMoveZ = 0;
+  private mobileSprint = false;
+  private mobileBlocking = false;
+
+  public graphicsProfile: ResolvedGraphicsProfile;
+  public mouseSensitivity = 1.0;
 
   private animFrame = 0;
   private lastTime = performance.now();
@@ -106,38 +123,83 @@ export class GameEngine {
     this.socket = socket;
     this.localPlayerId = localPlayerId;
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setSize(container.clientWidth, container.clientHeight);
-    this.renderer.shadowMap.enabled = true;
+    const settings = loadUserSettings();
+    this.mouseSensitivity = settings.mouseSensitivity;
+    this.graphicsProfile = resolveGraphicsProfile(settings.quality);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: this.graphicsProfile.antialias,
+      powerPreference: 'high-performance'
+    });
+    this.renderer.shadowMap.enabled = this.graphicsProfile.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.display = 'block';
     container.innerHTML = '';
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#141722');
-    this.scene.fog = new THREE.FogExp2('#141722', 0.013);
+    this.scene.fog = new THREE.FogExp2('#141722', 0.008);
 
-    this.camera = new THREE.PerspectiveCamera(60, container.clientWidth / container.clientHeight, 0.2, 340);
-    this.world = buildFantasyWorld(this.scene, this.renderer);
+    this.camera = new THREE.PerspectiveCamera(60, container.clientWidth / container.clientHeight, 0.2, 360);
+    this.world = buildFantasyWorld(this.scene, this.renderer, this.graphicsProfile);
     this.vfx = new VFXManager(this.scene);
 
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(container.clientWidth, container.clientHeight),
-      0.34,
+      0.32,
       0.45,
       0.84
     );
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
+    this.applyGraphicsProfile(settings.quality, settings.mouseSensitivity);
     this.bindEvents();
     this.bindNetwork();
     this.startLoop();
+  }
+
+  public applyGraphicsProfile(mode: GraphicsQualityMode, sensitivity?: number) {
+    if (typeof sensitivity === 'number') {
+      this.mouseSensitivity = sensitivity;
+    }
+    this.graphicsProfile = resolveGraphicsProfile(mode);
+    this.renderer.shadowMap.enabled = this.graphicsProfile.shadowsEnabled;
+    this.world.dirLight.castShadow = this.graphicsProfile.shadowsEnabled;
+    this.bloomPass.enabled = this.graphicsProfile.bloomEnabled;
+    this.onResize();
+  }
+
+  public setMobileMove(x: number, z: number, sprint: boolean) {
+    this.mobileMoveX = x;
+    this.mobileMoveZ = z;
+    this.mobileSprint = sprint;
+  }
+
+  public addMobileCameraDelta(dx: number, dy: number) {
+    if (this.isPaused || this.isInventoryOpen) return;
+    const sens = 0.0042 * this.mouseSensitivity;
+    this.cameraYaw -= dx * sens;
+    this.cameraPitch = Math.max(0.08, Math.min(1.05, this.cameraPitch + dy * sens * 0.85));
+  }
+
+  public setMobileBlocking(held: boolean) {
+    this.mobileBlocking = held;
+  }
+
+  public sendInteract() {
+    this.socket.emit('interact');
+  }
+
+  public toggleLockOnPublic() {
+    this.toggleLockOn();
   }
 
   private bindNetwork() {
@@ -206,7 +268,9 @@ export class GameEngine {
       }
     }
     for (const p of snap.players) {
-      const appKey = `${p.appearance.gender}_${p.appearance.armorPreset}_${p.appearance.hairStyle}_${p.appearance.hairColor}_${p.appearance.skinTone}_${p.appearance.facePreset}_${p.equippedArmor}`;
+      const build = p.appearance.bodyBuild || 'balanced';
+      const fhair = p.appearance.facialHair || 0;
+      const appKey = `${p.appearance.gender}_${p.appearance.armorPreset}_${p.appearance.hairStyle}_${p.appearance.hairColor}_${p.appearance.skinTone}_${p.appearance.facePreset}_${p.appearance.eyeColor || ''}_${fhair}_${build}_${p.equippedArmor}`;
       let entry = this.playerRigs.get(p.id);
       if (!entry || entry.appearanceKey !== appKey) {
         if (entry) this.scene.remove(entry.rig.root);
@@ -223,7 +287,7 @@ export class GameEngine {
         this.playerRigs.set(p.id, entry);
       }
       entry.rig.root.visible = p.connected;
-      equipRigWeapon(entry.rig, p.equippedWeapon);
+      equipRigGear(entry.rig, p.equippedWeapon, p.equippedShield || 'none', p.equippedHelmet || 'none');
       entry.targetPos.set(p.pos.x, p.pos.y, p.pos.z);
       entry.targetYaw = p.yaw;
       entry.rig.bondBubble.visible = p.eternalBondTimer > 0;
@@ -295,14 +359,13 @@ export class GameEngine {
     } else if (e.code === 'KeyQ') {
       this.triggerCombatAction('special_ability');
       soundEngine.playCast();
-    } else if (e.code === 'KeyR') {
-      this.triggerCombatAction('heavy_attack');
-      soundEngine.playSwing(true);
-    } else if (e.code === 'KeyH') {
+    } else if (e.code === 'KeyR' || e.code === 'KeyH') {
       this.triggerCombatAction('use_potion');
+    } else if (e.code === 'KeyC') {
+      this.triggerCombatAction('cycle_weapon');
     } else if (e.code === 'KeyB') {
       this.triggerCombatAction('eternal_bond');
-    } else if (e.code === 'KeyT' || e.code === 'KeyF') {
+    } else if (e.code === 'KeyF' || e.code === 'KeyT') {
       this.toggleLockOn();
     } else if (e.code === 'Digit1') {
       this.sendEmote('wave');
@@ -319,8 +382,9 @@ export class GameEngine {
 
   private onMouseMove = (e: MouseEvent) => {
     if ((!this.pointerLocked && !this.mouseDragRotating) || this.isPaused || this.isInventoryOpen) return;
-    this.cameraYaw -= e.movementX * 0.0028;
-    this.cameraPitch = Math.max(0.08, Math.min(1.05, this.cameraPitch + e.movementY * 0.0024));
+    const sens = this.mouseSensitivity;
+    this.cameraYaw -= e.movementX * 0.0026 * sens;
+    this.cameraPitch = Math.max(0.08, Math.min(1.05, this.cameraPitch + e.movementY * 0.0022 * sens));
   };
 
   private onMouseDown = (e: MouseEvent) => {
@@ -343,13 +407,8 @@ export class GameEngine {
     }
 
     if (e.button === 0) {
-      this.triggerCombatAction('light_attack');
-      const me = this.getLocalPlayer();
-      if (me && WEAPONS[me.equippedWeapon].isRanged) {
-        soundEngine.playCast();
-      } else {
-        soundEngine.playSwing(false);
-      }
+      this.leftMouseHeld = true;
+      this.leftMouseDownTime = performance.now();
     } else if (e.button === 2) {
       this.rightMouseHeld = true;
       this.rightMouseDownTime = performance.now();
@@ -361,10 +420,22 @@ export class GameEngine {
 
   private onMouseUp = (e: MouseEvent) => {
     this.mouseDragRotating = false;
-    if (e.button === 2) {
+    if (e.button === 0 && this.leftMouseHeld) {
+      const elapsed = performance.now() - this.leftMouseDownTime;
+      this.leftMouseHeld = false;
+      if (!this.isPaused && !this.isInventoryOpen) {
+        const action: CombatActionType = elapsed > 360 ? 'charged_attack' : 'light_attack';
+        this.triggerCombatAction(action);
+        const me = this.getLocalPlayer();
+        if (me && WEAPONS[me.equippedWeapon].isRanged) {
+          soundEngine.playCast();
+        } else {
+          soundEngine.playSwing(elapsed > 360);
+        }
+      }
+    } else if (e.button === 2) {
       const elapsed = performance.now() - this.rightMouseDownTime;
       this.rightMouseHeld = false;
-      // Quick right click (< 200ms) triggers Heavy Attack; holding blocks!
       if (elapsed < 200 && !this.isPaused && !this.isInventoryOpen) {
         this.triggerCombatAction('heavy_attack');
         soundEngine.playSwing(true);
@@ -378,18 +449,36 @@ export class GameEngine {
 
   private onPointerLockChangeEvent = () => {
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    this.renderer.domElement.style.cursor = this.pointerLocked ? 'none' : 'default';
     this.onPointerLockChange?.(this.pointerLocked);
   };
 
   private onResize = () => {
-    const w = this.container.clientWidth;
-    const h = this.container.clientHeight;
-    if (w <= 0 || h <= 0) return;
-    this.camera.aspect = w / h;
+    const cw = this.container.clientWidth;
+    const ch = this.container.clientHeight;
+    if (cw <= 0 || ch <= 0) return;
+
+    const aspect = cw / ch;
+    let targetW = Math.min(cw, this.graphicsProfile.maxWidth);
+    let targetH = Math.min(ch, this.graphicsProfile.maxHeight);
+    if (targetW / targetH > aspect) targetW = Math.round(targetH * aspect);
+    else targetH = Math.round(targetW / aspect);
+
+    this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
-    this.composer.setSize(w, h);
-    this.bloomPass.resolution.set(w, h);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.graphicsProfile.maxDpr));
+    this.renderer.setSize(targetW, targetH, false);
+    this.composer.setSize(targetW, targetH);
+    this.bloomPass.resolution.set(targetW, targetH);
+  };
+
+  private onWebGLContextLost = (e: Event) => {
+    e.preventDefault();
+    this.rafRunning = false;
+  };
+
+  private onWebGLContextRestored = () => {
+    if (!this.rafRunning) this.startLoop();
   };
 
   private bindEvents() {
@@ -401,6 +490,8 @@ export class GameEngine {
     window.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('resize', this.onResize);
     document.addEventListener('pointerlockchange', this.onPointerLockChangeEvent);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.onWebGLContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.onWebGLContextRestored);
   }
 
   public setMenuState(paused: boolean, invOpen: boolean) {
@@ -490,8 +581,8 @@ export class GameEngine {
   }
 
   private buildMoveInput(): PlayerMoveInput {
-    let moveX = 0;
-    let moveZ = 0;
+    let moveX = this.mobileMoveX;
+    let moveZ = this.mobileMoveZ;
     if (!this.isPaused && !this.isInventoryOpen) {
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveZ -= 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveZ += 1;
@@ -510,9 +601,9 @@ export class GameEngine {
       moveX,
       moveZ,
       cameraYaw: this.cameraYaw,
-      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+      sprint: this.mobileSprint || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
       jump,
-      blocking: this.rightMouseHeld,
+      blocking: this.rightMouseHeld || this.mobileBlocking,
       lockTargetId: this.lockTargetId
     };
   }
@@ -532,7 +623,11 @@ export class GameEngine {
       }
 
       this.updateVisuals(dt, timeSec);
-      this.composer.render();
+      if (this.graphicsProfile.bloomEnabled) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
       this.animFrame = requestAnimationFrame(step);
     };
     this.animFrame = requestAnimationFrame(step);
@@ -560,7 +655,7 @@ export class GameEngine {
         const entry = this.enemyVisuals.get(e.id);
         if (!entry) continue;
         entry.vis.root.position.lerp(entry.targetPos, 0.24);
-        animateEnemyVisual(entry.vis, e, dt, this.camera.position);
+        animateEnemyVisual(entry.vis, e, dt, timeSec, this.camera.position, this.graphicsProfile.enemyDrawDistance);
       }
 
       for (const b of snap.bosses) {
@@ -571,7 +666,18 @@ export class GameEngine {
       }
 
       const region = me ? getRegionAt(me.pos.x, me.pos.z) : 'forgotten_kingdom';
-      this.world.update(timeSec, region, snap.shrines, snap.chests, snap.collectibles, snap.coopDoors, snap.traps, this.scene);
+      this.world.update(
+        timeSec,
+        dt,
+        region,
+        snap.environment,
+        snap.shrines,
+        snap.chests,
+        snap.collectibles,
+        snap.coopDoors,
+        snap.traps,
+        this.scene
+      );
       this.vfx.syncProjectiles(snap.projectiles);
       this.vfx.updateBondTether(snap.players, timeSec);
     }
@@ -626,8 +732,7 @@ export class GameEngine {
         this.camera.lookAt(focus);
       }
 
-      // Move directional shadow frustum with local player
-      this.world.dirLight.position.set(focus.x + 35, focus.y + 55, focus.z + 25);
+      // Keep shadow target centered on player while preserving sun/moon orbital angle
       this.world.dirLight.target.position.copy(focus);
     }
 
@@ -747,6 +852,8 @@ export class GameEngine {
     window.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('resize', this.onResize);
     document.removeEventListener('pointerlockchange', this.onPointerLockChangeEvent);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onWebGLContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onWebGLContextRestored);
     this.composer.dispose();
     this.renderer.dispose();
   }

@@ -1,11 +1,24 @@
 import {
   ArmorId,
+  BootsId,
   BossId,
   ClassId,
   EnemyType,
+  GlovesId,
+  HelmetId,
+  LootRarity,
   PlayerStats,
+  ShieldId,
   WeaponId
 } from './types.js';
+
+export const RARITY_COLORS: Record<LootRarity, string> = {
+  common: '#cbd5e1',
+  uncommon: '#4ade80',
+  rare: '#60a5fa',
+  epic: '#c084fc',
+  legendary: '#fbbf24'
+};
 
 export interface ClassDef {
   id: ClassId;
@@ -13,6 +26,7 @@ export interface ClassDef {
   title: string;
   description: string;
   startingWeapon: WeaponId;
+  startingShield: ShieldId;
   startingArmor: ArmorId;
   baseStats: PlayerStats;
   specialName: string;
@@ -28,6 +42,7 @@ export const CLASSES: Record<ClassId, ClassDef> = {
     title: 'Vanguard of the Silver Oath',
     description: 'Balanced sword-and-shield defender with high poise, sturdy vitality, and heavy guard resilience.',
     startingWeapon: 'longsword',
+    startingShield: 'knight_shield',
     startingArmor: 'oathkeeper',
     baseStats: { vigor: 14, strength: 13, dexterity: 10, intelligence: 8 },
     specialName: 'Aegis Shockwave',
@@ -41,6 +56,7 @@ export const CLASSES: Record<ClassId, ClassDef> = {
     title: 'Breaker of Cursed Crowns',
     description: 'Relentless greatsword champion excelling at sweeping arcs and shattering enemy posture.',
     startingWeapon: 'greatsword',
+    startingShield: 'none',
     startingArmor: 'ashen_plate',
     baseStats: { vigor: 15, strength: 16, dexterity: 9, intelligence: 6 },
     specialName: 'Earthshatter Cleave',
@@ -54,6 +70,7 @@ export const CLASSES: Record<ClassId, ClassDef> = {
     title: 'Starweaver of Sunken Lore',
     description: 'Arcane scholar channeling lunar bolts and devastating astral comets from afar.',
     startingWeapon: 'magic_staff',
+    startingShield: 'none',
     startingArmor: 'royal_vestments',
     baseStats: { vigor: 10, strength: 7, dexterity: 11, intelligence: 17 },
     specialName: 'Astral Comet',
@@ -67,6 +84,7 @@ export const CLASSES: Record<ClassId, ClassDef> = {
     title: 'Blade of the Whispering Veil',
     description: 'Swift twin-dagger duelist with lethal critical strikes, agile dodges, and rapid combos.',
     startingWeapon: 'twin_daggers',
+    startingShield: 'none',
     startingArmor: 'shadow_silk',
     baseStats: { vigor: 11, strength: 9, dexterity: 17, intelligence: 9 },
     specialName: 'Phantom Flurry',
@@ -79,11 +97,14 @@ export const CLASSES: Record<ClassId, ClassDef> = {
 export interface WeaponDef {
   id: WeaponId;
   name: string;
-  category: 'sword' | 'greatsword' | 'daggers' | 'staff' | 'halberd';
+  category: 'sword' | 'katana' | 'greatsword' | 'spear' | 'daggers' | 'axe' | 'staff' | 'halberd';
+  rarity: LootRarity;
   description: string;
   baseDamage: number;
   heavyMultiplier: number;
+  chargedMultiplier: number;
   staggerDamage: number;
+  knockback: number;
   range: number;
   arcRadians: number;
   lightStamina: number;
@@ -100,12 +121,15 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     id: 'longsword',
     name: 'Oathkeeper Longsword',
     category: 'sword',
+    rarity: 'common',
     description: 'Tempered castle steel etched with silver vows. Reliable reach and crisp 3-hit combos.',
     baseDamage: 28,
     heavyMultiplier: 1.65,
+    chargedMultiplier: 2.25,
     staggerDamage: 22,
+    knockback: 2.0,
     range: 3.1,
-    arcRadians: 1.8,
+    arcRadians: 1.75,
     lightStamina: 14,
     heavyStamina: 26,
     attackDuration: 0.42,
@@ -113,16 +137,39 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     scalingStat: 'strength',
     trailColor: '#d9e7ff'
   },
+  katana: {
+    id: 'katana',
+    name: 'Moonveil Katana',
+    category: 'katana',
+    rarity: 'rare',
+    description: 'Curved eastern blade forged for razor-quick iaido slashes and bleed-like critical stagger.',
+    baseDamage: 33,
+    heavyMultiplier: 1.8,
+    chargedMultiplier: 2.45,
+    staggerDamage: 24,
+    knockback: 1.8,
+    range: 3.3,
+    arcRadians: 1.95,
+    lightStamina: 11,
+    heavyStamina: 22,
+    attackDuration: 0.34,
+    heavyDuration: 0.54,
+    scalingStat: 'dexterity',
+    trailColor: '#7dd3fc'
+  },
   greatsword: {
     id: 'greatsword',
     name: 'Ashen Greatsword',
     category: 'greatsword',
+    rarity: 'uncommon',
     description: 'Massive iron slab forged for shattering shields and felling towering abominations.',
     baseDamage: 44,
     heavyMultiplier: 1.85,
-    staggerDamage: 40,
-    range: 3.8,
-    arcRadians: 2.2,
+    chargedMultiplier: 2.6,
+    staggerDamage: 42,
+    knockback: 4.2,
+    range: 3.9,
+    arcRadians: 2.15,
     lightStamina: 22,
     heavyStamina: 36,
     attackDuration: 0.62,
@@ -130,14 +177,37 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     scalingStat: 'strength',
     trailColor: '#ff9452'
   },
+  spear: {
+    id: 'spear',
+    name: 'Vanguard Pike',
+    category: 'spear',
+    rarity: 'uncommon',
+    description: 'Long-shafted cavalry spear granting superior thrust reach from behind a raised shield.',
+    baseDamage: 32,
+    heavyMultiplier: 1.75,
+    chargedMultiplier: 2.35,
+    staggerDamage: 26,
+    knockback: 3.0,
+    range: 4.5,
+    arcRadians: 1.05,
+    lightStamina: 14,
+    heavyStamina: 25,
+    attackDuration: 0.44,
+    heavyDuration: 0.68,
+    scalingStat: 'dexterity',
+    trailColor: '#fde68a'
+  },
   twin_daggers: {
     id: 'twin_daggers',
     name: 'Nightveil Twin Daggers',
     category: 'daggers',
+    rarity: 'common',
     description: 'Paired curved obsidian blades enabling blindingly fast strikes and lethal criticals.',
-    baseDamage: 22,
+    baseDamage: 23,
     heavyMultiplier: 1.75,
+    chargedMultiplier: 2.3,
     staggerDamage: 16,
+    knockback: 1.2,
     range: 2.5,
     arcRadians: 1.6,
     lightStamina: 9,
@@ -147,14 +217,37 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     scalingStat: 'dexterity',
     trailColor: '#a855f7'
   },
+  war_axe: {
+    id: 'war_axe',
+    name: 'Crimson War Axe',
+    category: 'axe',
+    rarity: 'rare',
+    description: 'Double-bitted executioner axe capable of breaking orc and knight guards in two swings.',
+    baseDamage: 41,
+    heavyMultiplier: 1.9,
+    chargedMultiplier: 2.55,
+    staggerDamage: 45,
+    knockback: 4.0,
+    range: 3.4,
+    arcRadians: 2.0,
+    lightStamina: 19,
+    heavyStamina: 33,
+    attackDuration: 0.54,
+    heavyDuration: 0.78,
+    scalingStat: 'strength',
+    trailColor: '#f87171'
+  },
   magic_staff: {
     id: 'magic_staff',
     name: 'Starlight Catalyst',
     category: 'staff',
+    rarity: 'common',
     description: 'Ancient crescent-crowned staff firing bolts of condensed starlight.',
-    baseDamage: 26,
+    baseDamage: 27,
     heavyMultiplier: 1.9,
+    chargedMultiplier: 2.5,
     staggerDamage: 20,
+    knockback: 2.2,
     range: 18,
     arcRadians: 0.9,
     lightStamina: 12,
@@ -169,16 +262,19 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     id: 'moonlit_blade',
     name: 'Moonlit Oathblade',
     category: 'sword',
-    description: 'Rare relic from the Whispering Forest. Sends a crescent beam with heavy attacks.',
-    baseDamage: 38,
-    heavyMultiplier: 1.9,
-    staggerDamage: 30,
-    range: 3.4,
+    rarity: 'epic',
+    description: 'Epic relic from the Whispering Forest. Sends a crescent beam with heavy & charged attacks.',
+    baseDamage: 40,
+    heavyMultiplier: 1.95,
+    chargedMultiplier: 2.65,
+    staggerDamage: 32,
+    knockback: 3.2,
+    range: 3.5,
     arcRadians: 2.0,
     lightStamina: 14,
     heavyStamina: 26,
-    attackDuration: 0.4,
-    heavyDuration: 0.62,
+    attackDuration: 0.39,
+    heavyDuration: 0.6,
     scalingStat: 'dexterity',
     trailColor: '#67e8f9'
   },
@@ -186,16 +282,19 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     id: 'abyssal_halberd',
     name: 'Abyssal Halberd',
     category: 'halberd',
-    description: 'Long-hafted polearm recovered from the Sunken Ruins with sweeping crowd control.',
-    baseDamage: 48,
-    heavyMultiplier: 1.85,
-    staggerDamage: 42,
-    range: 4.3,
-    arcRadians: 2.3,
+    rarity: 'legendary',
+    description: 'Legendary polearm claimed from the Fallen King with sweeping crowd-shattering arcs.',
+    baseDamage: 52,
+    heavyMultiplier: 1.95,
+    chargedMultiplier: 2.75,
+    staggerDamage: 48,
+    knockback: 4.8,
+    range: 4.6,
+    arcRadians: 2.35,
     lightStamina: 20,
     heavyStamina: 34,
-    attackDuration: 0.56,
-    heavyDuration: 0.82,
+    attackDuration: 0.54,
+    heavyDuration: 0.8,
     scalingStat: 'strength',
     trailColor: '#c084fc'
   },
@@ -203,10 +302,13 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     id: 'sunfire_staff',
     name: 'Cinderflame Rod',
     category: 'staff',
+    rarity: 'epic',
     description: 'Searing royal catalyst unearthed in the deep catacombs.',
-    baseDamage: 39,
-    heavyMultiplier: 2.0,
+    baseDamage: 42,
+    heavyMultiplier: 2.05,
+    chargedMultiplier: 2.7,
     staggerDamage: 28,
+    knockback: 2.6,
     range: 20,
     arcRadians: 1.0,
     lightStamina: 13,
@@ -219,9 +321,68 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
   }
 };
 
+export interface ShieldDef {
+  id: ShieldId;
+  name: string;
+  rarity: LootRarity;
+  blockMitigation: number; // 0..1
+  parryWindowSec: number;
+  staminaDrain: number;
+  description: string;
+}
+
+export const SHIELDS: Record<ShieldId, ShieldDef> = {
+  none: {
+    id: 'none',
+    name: 'No Shield (Weapon Guard)',
+    rarity: 'common',
+    blockMitigation: 0.55,
+    parryWindowSec: 0.22,
+    staminaDrain: 18,
+    description: 'Deflect attacks directly with your blade.'
+  },
+  wooden_shield: {
+    id: 'wooden_shield',
+    name: 'Oakwood Round Shield',
+    rarity: 'common',
+    blockMitigation: 0.72,
+    parryWindowSec: 0.3,
+    staminaDrain: 14,
+    description: 'Light wooden buckler ideal for nimble parries.'
+  },
+  iron_shield: {
+    id: 'iron_shield',
+    name: 'Reinforced Iron Shield',
+    rarity: 'uncommon',
+    blockMitigation: 0.8,
+    parryWindowSec: 0.28,
+    staminaDrain: 12,
+    description: 'Rivet-bound iron round shield tested in border skirmishes.'
+  },
+  knight_shield: {
+    id: 'knight_shield',
+    name: 'Oathkeeper Kite Shield',
+    rarity: 'rare',
+    blockMitigation: 0.86,
+    parryWindowSec: 0.32,
+    staminaDrain: 10,
+    description: 'Silver-trimmed heater shield borne by knights of the realm.'
+  },
+  tower_shield: {
+    id: 'tower_shield',
+    name: 'Aegis Heavy Tower Shield',
+    rarity: 'epic',
+    blockMitigation: 0.94,
+    parryWindowSec: 0.26,
+    staminaDrain: 7,
+    description: 'Colossal bastion shield capable of halting boss slams almost unscathed.'
+  }
+};
+
 export interface ArmorDef {
   id: ArmorId;
   name: string;
+  rarity: LootRarity;
   description: string;
   defense: number;
   poiseBonus: number;
@@ -235,6 +396,7 @@ export const ARMORS: Record<ArmorId, ArmorDef> = {
   oathkeeper: {
     id: 'oathkeeper',
     name: 'Oathkeeper Plate',
+    rarity: 'uncommon',
     description: 'Burnished silver-slate armor worn by sworn guardians of the realm.',
     defense: 18,
     poiseBonus: 15,
@@ -246,6 +408,7 @@ export const ARMORS: Record<ArmorId, ArmorDef> = {
   wanderer: {
     id: 'wanderer',
     name: 'Hollowed Wanderer Garb',
+    rarity: 'common',
     description: 'Weathered leather and chainmail built for long expeditions through cursed lands.',
     defense: 12,
     poiseBonus: 8,
@@ -257,6 +420,7 @@ export const ARMORS: Record<ArmorId, ArmorDef> = {
   royal_vestments: {
     id: 'royal_vestments',
     name: 'Astral Scholar Robes',
+    rarity: 'uncommon',
     description: 'Midnight velvet woven with silver star-thread that amplifies arcane focus.',
     defense: 10,
     poiseBonus: 6,
@@ -268,8 +432,9 @@ export const ARMORS: Record<ArmorId, ArmorDef> = {
   shadow_silk: {
     id: 'shadow_silk',
     name: 'Whispering Shroud',
+    rarity: 'rare',
     description: 'Supple raven-dyed lamellar favored by scouts of the Whispering Forest.',
-    defense: 13,
+    defense: 14,
     poiseBonus: 10,
     primaryColor: '#22242c',
     trimColor: '#a855f7',
@@ -279,14 +444,34 @@ export const ARMORS: Record<ArmorId, ArmorDef> = {
   ashen_plate: {
     id: 'ashen_plate',
     name: 'Ashen Warden Armor',
+    rarity: 'epic',
     description: 'Charred volcanic iron forged in memory of the fallen king’s elite guard.',
-    defense: 24,
+    defense: 25,
     poiseBonus: 22,
     primaryColor: '#2b292c',
     trimColor: '#f97316',
     cloakColor: '#2f1512',
     metalness: 0.85
   }
+};
+
+export const HELMETS: Record<HelmetId, { id: HelmetId; name: string; rarity: LootRarity; defense: number }> = {
+  none: { id: 'none', name: 'No Helmet (Show Face & Hair)', rarity: 'common', defense: 0 },
+  iron_helm: { id: 'iron_helm', name: 'Vanguard Iron Helm', rarity: 'uncommon', defense: 6 },
+  knight_helm: { id: 'knight_helm', name: 'Plumed Knight Visor', rarity: 'rare', defense: 10 },
+  royal_crown: { id: 'royal_crown', name: 'Crown of the Eternal Oath', rarity: 'legendary', defense: 14 }
+};
+
+export const GLOVES: Record<GlovesId, { id: GlovesId; name: string; rarity: LootRarity; defense: number }> = {
+  leather_gloves: { id: 'leather_gloves', name: 'Ranger Leather Gloves', rarity: 'common', defense: 2 },
+  iron_gauntlets: { id: 'iron_gauntlets', name: 'Steel Plate Gauntlets', rarity: 'rare', defense: 5 },
+  royal_cuffs: { id: 'royal_cuffs', name: 'Starwoven Cuffs', rarity: 'epic', defense: 4 }
+};
+
+export const BOOTS: Record<BootsId, { id: BootsId; name: string; rarity: LootRarity; defense: number }> = {
+  traveler_boots: { id: 'traveler_boots', name: 'Weathered Traveler Boots', rarity: 'common', defense: 2 },
+  steel_greaves: { id: 'steel_greaves', name: 'Oathkeeper Greaves', rarity: 'rare', defense: 6 },
+  shadow_treads: { id: 'shadow_treads', name: 'Nightveil Treads', rarity: 'epic', defense: 5 }
 };
 
 export const HAIR_STYLES = [
@@ -314,12 +499,17 @@ export const SKIN_TONES = [
   { name: 'Deep Umber', hex: '#5c3b28' }
 ];
 
-export const FACE_PRESETS = [
-  'Serene Resolve',
-  'Battle-Scarred',
-  'Moon Rune',
-  'Fierce Gaze'
+export const FACE_PRESETS = ['Serene Resolve', 'Battle-Scarred', 'Moon Rune', 'Fierce Gaze'];
+export const EYE_SHAPES = ['Almond', 'Sharp', 'Noble'];
+export const EYE_COLORS = [
+  { name: 'Slate Blue', hex: '#38bdf8' },
+  { name: 'Emerald', hex: '#34d399' },
+  { name: 'Amber Gold', hex: '#fbbf24' },
+  { name: 'Crimson', hex: '#f87171' },
+  { name: 'Violet', hex: '#c084fc' },
+  { name: 'Obsidian', hex: '#1e293b' }
 ];
+export const FACIAL_HAIR_STYLES = ['Clean Shaven', 'Noble Beard', 'Goatee', 'Full Beard'];
 
 export interface EnemyDef {
   type: EnemyType;
@@ -331,6 +521,7 @@ export interface EnemyDef {
   aggroRadius: number;
   attackRange: number;
   xpReward: number;
+  goldReward: number;
   attackKind: 'melee' | 'lunge' | 'ranged';
   scale: number;
   color: string;
@@ -348,6 +539,7 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
     aggroRadius: 15,
     attackRange: 2.3,
     xpReward: 45,
+    goldReward: 15,
     attackKind: 'melee',
     scale: 1.0,
     color: '#4c4640',
@@ -363,6 +555,7 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
     aggroRadius: 16,
     attackRange: 2.2,
     xpReward: 40,
+    goldReward: 12,
     attackKind: 'melee',
     scale: 0.96,
     color: '#d6d3c9',
@@ -378,6 +571,7 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
     aggroRadius: 17,
     attackRange: 2.8,
     xpReward: 95,
+    goldReward: 35,
     attackKind: 'melee',
     scale: 1.18,
     color: '#2c303a',
@@ -393,6 +587,7 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
     aggroRadius: 20,
     attackRange: 2.5,
     xpReward: 55,
+    goldReward: 18,
     attackKind: 'lunge',
     scale: 0.95,
     color: '#1b1d26',
@@ -400,17 +595,18 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
   },
   giant_spider: {
     type: 'giant_spider',
-    name: 'Duskfang Spider',
-    maxHp: 115,
+    name: 'Giant Venom Spider',
+    maxHp: 125,
     maxStagger: 50,
-    damage: 20,
-    speed: 5.0,
+    damage: 21,
+    speed: 5.4,
     aggroRadius: 18,
-    attackRange: 9.0,
-    xpReward: 70,
+    attackRange: 9.5,
+    xpReward: 75,
+    goldReward: 24,
     attackKind: 'ranged',
     scale: 1.15,
-    color: '#231f2e',
+    color: '#1f1b28',
     accentColor: '#4ade80'
   },
   forest_monster: {
@@ -423,10 +619,75 @@ export const ENEMY_DEFS: Record<EnemyType, EnemyDef> = {
     aggroRadius: 17,
     attackRange: 3.1,
     xpReward: 110,
+    goldReward: 38,
     attackKind: 'melee',
     scale: 1.35,
     color: '#2d3b2b',
     accentColor: '#22d3ee'
+  },
+  orc: {
+    type: 'orc',
+    name: 'Ironhide Orc',
+    maxHp: 210,
+    maxStagger: 95,
+    damage: 30,
+    speed: 4.2,
+    aggroRadius: 18,
+    attackRange: 2.9,
+    xpReward: 120,
+    goldReward: 42,
+    attackKind: 'lunge',
+    scale: 1.25,
+    color: '#3f593b',
+    accentColor: '#f59e0b'
+  },
+  troll: {
+    type: 'troll',
+    name: 'Cragback Troll',
+    maxHp: 320,
+    maxStagger: 130,
+    damage: 38,
+    speed: 3.1,
+    aggroRadius: 19,
+    attackRange: 3.6,
+    xpReward: 185,
+    goldReward: 65,
+    attackKind: 'melee',
+    scale: 1.65,
+    color: '#4c5246',
+    accentColor: '#ef4444'
+  },
+  soul_wraith: {
+    type: 'soul_wraith',
+    name: 'Soul Wraith',
+    maxHp: 145,
+    maxStagger: 55,
+    damage: 26,
+    speed: 4.8,
+    aggroRadius: 21,
+    attackRange: 11.5,
+    xpReward: 130,
+    goldReward: 45,
+    attackKind: 'ranged',
+    scale: 1.08,
+    color: '#1b2640',
+    accentColor: '#38bdf8'
+  },
+  ghost: {
+    type: 'ghost',
+    name: 'Pale Spectral Ghost',
+    maxHp: 115,
+    maxStagger: 45,
+    damage: 22,
+    speed: 5.2,
+    aggroRadius: 19,
+    attackRange: 6.5,
+    xpReward: 95,
+    goldReward: 32,
+    attackKind: 'melee',
+    scale: 1.02,
+    color: '#cbd5e1',
+    accentColor: '#67e8f9'
   }
 };
 

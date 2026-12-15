@@ -94,6 +94,14 @@ export class VFXManager {
             ? '#fb923c'
             : p.kind === 'venom_spit'
             ? '#4ade80'
+            : p.kind === 'web_shot'
+            ? '#e2e8f0'
+            : p.kind === 'boulder_throw'
+            ? '#78716c'
+            : p.kind === 'soul_bolt'
+            ? '#38bdf8'
+            : p.kind === 'ghost_wisp'
+            ? '#a5f3fc'
             : '#c084fc';
         const geo =
           p.kind === 'lunar_arc'
