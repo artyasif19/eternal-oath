@@ -104,6 +104,7 @@ export class CharacterCreatorUI {
 
   private statusMsg = '';
   private activeCustomTab: 'identity' | 'face' | 'gear' = 'identity';
+  private showWelcomeNote = true;
 
   constructor(
     root: HTMLElement,
@@ -134,6 +135,27 @@ export class CharacterCreatorUI {
 
     this.root.innerHTML = `
       <div class="creator-screen">
+        ${
+          this.showWelcomeNote
+            ? `
+          <div id="welcome-note-overlay" class="welcome-backdrop" role="dialog" aria-modal="true" aria-label="Welcome Note">
+            <div class="welcome-modal">
+              <button id="welcome-close-x" class="welcome-close-x" aria-label="Close welcome note" title="Close">&times;</button>
+              <h2 class="serif" style="margin:0 28px 10px 0;color:var(--gold-bright);font-size:1.25rem;letter-spacing:0.06em;">
+                👋 Welcome to ETERNAL OATH!
+              </h2>
+              <p>Hi everyone! I'm Asif, the creator of this little passion project. ETERNAL OATH is a co-op dark fantasy RPG that I'm developing, and I'm excited to share it with you!</p>
+              <p>I'd love for you to try it out and share your thoughts. Your feedback, suggestions, and ideas would really help me improve the game.</p>
+              <p>Thank you for stopping by, and welcome to the world of ETERNAL OATH! ⚔️</p>
+              <div class="welcome-link-row">
+                🔗 <a href="https://eternal-oath.onrender.com/" target="_blank" rel="noopener noreferrer">https://eternal-oath.onrender.com/</a>
+              </div>
+              <button id="welcome-close-btn" class="primary-btn" style="margin-top:6px;">Close &amp; Enter Character Screen</button>
+            </div>
+          </div>
+        `
+            : ''
+        }
         <!-- Left Customization Panel -->
         <div class="panel-card" style="overflow-y:auto;max-height:100vh;">
           <div>
@@ -368,6 +390,7 @@ export class CharacterCreatorUI {
 
             <div id="creator-status" style="min-height:20px;font-size:0.82rem;color:#fca5a5;">${this.escapeHtml(this.statusMsg)}</div>
             <div id="lobby-public-info" style="font-size:0.75rem;color:var(--text-dim);word-break:break-all;"></div>
+            <button id="btn-open-welcome" class="secondary-btn" style="font-size:0.74rem;padding:6px 10px;width:100%;">👋 Creator's Welcome Note</button>
           </div>
 
           <div class="class-box" style="font-size:0.75rem;color:var(--text-dim);">
@@ -546,6 +569,20 @@ export class CharacterCreatorUI {
         saveUserSettings(s);
         this.render();
       });
+    });
+
+    const dismissWelcome = () => {
+      this.showWelcomeNote = false;
+      this.root.querySelector('#welcome-note-overlay')?.remove();
+    };
+    this.root.querySelector('#welcome-close-x')?.addEventListener('click', dismissWelcome);
+    this.root.querySelector('#welcome-close-btn')?.addEventListener('click', dismissWelcome);
+    this.root.querySelector('#welcome-note-overlay')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) dismissWelcome();
+    });
+    this.root.querySelector('#btn-open-welcome')?.addEventListener('click', () => {
+      this.showWelcomeNote = true;
+      this.render();
     });
 
     this.root.querySelector('#btn-create-room')?.addEventListener('click', async () => {

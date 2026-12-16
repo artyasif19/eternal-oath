@@ -130,6 +130,7 @@ export class GameHUD {
   private updateMobileVisibility() {
     const mobActive = this.isMobileActive();
     const showMob = mobActive && !this.isPaused && !this.isInventoryOpen && !this.isInviteOpen;
+    this.engine.mobileModeActive = mobActive;
     this.mobileUI?.setVisible(showMob);
     this.hudRoot.classList.toggle('mobile-hud-on', mobActive);
     const rotateEl = this.hudRoot.querySelector<HTMLElement>('#rotate-overlay');
@@ -279,7 +280,7 @@ export class GameHUD {
       </div>
 
       <!-- Interact Prompt -->
-      <div id="interact-prompt" class="interact-prompt" style="display:none;"></div>
+      <div id="interact-prompt" class="interact-prompt hud-interactive" style="display:none;"></div>
 
       <!-- Pointer Lock Hint -->
       <div id="pointer-hint" class="pointer-hint">Click anywhere on the world to control camera &amp; combat • [Tab] Gear • [Esc] Pause</div>
@@ -323,6 +324,12 @@ export class GameHUD {
       <!-- Modal Layer -->
       <div id="modal-layer" class="hud-interactive" style="display:none;"></div>
     `;
+
+    this.hudRoot.querySelector('#interact-prompt')?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.engine.sendInteract();
+    });
 
     this.hudRoot.querySelector('#btn-copy-invite')?.addEventListener('click', async () => {
       await this.fetchNetworkInfo();
@@ -409,7 +416,7 @@ export class GameHUD {
 
       const nameLvl = this.hudRoot.querySelector('#me-name-lvl');
       if (nameLvl) {
-        const sp = me.skillPoints > 0 ? ` • +${me.skillPoints} SP [Tab]` : '';
+        const sp = me.skillPoints > 0 ? (this.isMobileActive() ? ` • +${me.skillPoints} SP` : ` • +${me.skillPoints} SP [Tab]`) : '';
         nameLvl.textContent = `${me.appearance.name} • Lv.${me.level}${sp}`;
       }
       const xpEl = this.hudRoot.querySelector('#me-xp');
@@ -518,7 +525,7 @@ export class GameHUD {
     if (promptEl) {
       if (prompt) {
         promptEl.style.display = 'block';
-        promptEl.textContent = prompt;
+        promptEl.textContent = this.isMobileActive() ? prompt.replace(/^\[E\]\s*/i, 'Tap to ') : prompt;
       } else {
         promptEl.style.display = 'none';
       }

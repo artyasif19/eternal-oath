@@ -102,6 +102,7 @@ export class GameEngine {
   private mobileMoveZ = 0;
   private mobileSprint = false;
   private mobileBlocking = false;
+  public mobileModeActive = false;
 
   public graphicsProfile: ResolvedGraphicsProfile;
   public mouseSensitivity = 1.0;
@@ -390,16 +391,18 @@ export class GameEngine {
   private onMouseDown = (e: MouseEvent) => {
     soundEngine.unlock();
     if (this.isPaused || this.isInventoryOpen) return;
+    if (this.mobileModeActive) return;
 
     const canvas = this.renderer.domElement;
-    if (e.target === canvas && !this.worldInteracted) {
+    if (e.target !== canvas) return;
+    if (!this.worldInteracted) {
       this.worldInteracted = true;
       this.onPointerLockChange?.(true);
       this.requestLock();
       return;
     }
 
-    if (!this.pointerLocked && e.target === canvas) {
+    if (!this.pointerLocked) {
       this.requestLock();
       if (e.button === 1 || e.button === 2) {
         this.mouseDragRotating = true;
@@ -420,6 +423,11 @@ export class GameEngine {
 
   private onMouseUp = (e: MouseEvent) => {
     this.mouseDragRotating = false;
+    if (this.mobileModeActive) {
+      this.leftMouseHeld = false;
+      this.rightMouseHeld = false;
+      return;
+    }
     if (e.button === 0 && this.leftMouseHeld) {
       const elapsed = performance.now() - this.leftMouseDownTime;
       this.leftMouseHeld = false;

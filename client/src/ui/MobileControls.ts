@@ -40,7 +40,7 @@ export class MobileControlsUI {
       <div class="mob-right-cluster">
         <div class="mob-utility-row">
           <button id="mob-lock" class="mob-mini-btn">LOCK</button>
-          <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);">ACT [E]</button>
+          <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);color:var(--gold-bright);">USE</button>
           <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;">HEAL</button>
           <button id="mob-inv" class="mob-mini-btn">GEAR</button>
           <button id="mob-pause" class="mob-mini-btn">MENU</button>
@@ -88,6 +88,7 @@ export class MobileControlsUI {
 
     joyBase.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       soundEngine.unlock();
       this.joyPointerId = e.pointerId;
       joyBase.setPointerCapture(e.pointerId);
@@ -111,6 +112,7 @@ export class MobileControlsUI {
     // Camera Drag Area (Multitouch independent)
     camZone.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       soundEngine.unlock();
       if (this.camPointerId === null) {
         this.camPointerId = e.pointerId;
@@ -137,17 +139,25 @@ export class MobileControlsUI {
     const sprintBtn = this.root.querySelector<HTMLElement>('#mob-sprint')!;
     sprintBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.sprintActive = !this.sprintActive;
       sprintBtn.classList.toggle('active', this.sprintActive);
     });
 
     // Combat & Utility Buttons
     const bindTap = (sel: string, fn: () => void) => {
-      this.root.querySelector(sel)?.addEventListener('pointerdown', (e) => {
+      const btn = this.root.querySelector<HTMLElement>(sel);
+      if (!btn) return;
+      btn.addEventListener('pointerdown', (e) => {
         e.preventDefault();
+        e.stopPropagation();
         soundEngine.unlock();
+        btn.classList.add('active');
         fn();
       });
+      const clear = () => btn.classList.remove('active');
+      btn.addEventListener('pointerup', clear);
+      btn.addEventListener('pointercancel', clear);
     };
 
     bindTap('#mob-attack', () => {
@@ -188,6 +198,7 @@ export class MobileControlsUI {
     const blockBtn = this.root.querySelector<HTMLElement>('#mob-block')!;
     blockBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.engine.setMobileBlocking(true);
       blockBtn.classList.add('active');
     });
