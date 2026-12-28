@@ -1,13 +1,28 @@
 import { io, Socket } from 'socket.io-client';
-import { CharacterAppearance } from '../../shared/types';
 import { assetManager } from './game/assetLoader';
 import { GameEngine } from './game/GameEngine';
-import { CharacterCreatorUI } from './ui/CharacterCreator';
+import {
+  CharacterCreatorUI,
+  ContinueInfo,
+  ExtendedAppearance,
+  applyEoSettingsToDocument,
+  loadEoSettings
+} from './ui/CharacterCreator';
 import { GameHUD } from './ui/GameHUD';
 import { soundEngine } from './audio/soundEngine';
 import './styles.css';
 
 const TOKEN_KEY = 'eternal_oath_player_token_v1';
+/**
+ * Last played realm, used for the main-menu Continue entry. Stores the room
+ * code plus the player token that realm knows us by, so Continue rejoins as
+ * the same soul and the server restores level/gear/progress from its save.
+ */
+const LAST_SESSION_KEY = 'eo-last-session';
+
+interface LastSession extends ContinueInfo {
+  playerToken: string;
+}
 
 function getOrCreatePlayerToken(): string {
   try {
@@ -21,6 +36,39 @@ function getOrCreatePlayerToken(): string {
     return token;
   } catch {
     return `soul_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function loadLastSession(): LastSession | null {
+  try {
+    const raw = localStorage.getItem(LAST_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastSession>;
+    if (!parsed.roomCode || !parsed.playerToken) return null;
+    return {
+      roomCode: String(parsed.roomCode).toUpperCase(),
+      playerToken: String(parsed.playerToken),
+      name: String(parsed.name || 'Ashen Wanderer'),
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now()
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSession(session: LastSession) {
+  try {
+    localStorage.setItem(LAST_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore
+  }
+}
+
+function clearLastSession() {
+  try {
+    localStorage.removeItem(LAST_SESSION_KEY);
+  } catch {
+    // ignore
   }
 }
 
@@ -43,9 +91,30 @@ function connectSocket(): Socket {
   return socket;
 }
 
-function enterGameWorld(socket: Socket, roomCode: string, playerId: string) {
-  creatorUI?.disposePreview();
+/** Unlock audio (user gesture) and re-apply the saved mute preference. */
+function unlockAudio() {
+  soundEngine.unlock();
+  soundEngine.refreshSettingsFromStorage();
+  const s = loadEoSettings();
+  soundEngine.setMuted(s.muted || (s.musicVolume <= 0 && s.sfxVolume <= 0));
+}
+
+function enterGameWorld(
+  socket: Socket,
+  roomCode: string,
+  playerId: string,
+  playerToken: string,
+  appearance: ExtendedAppearance
+) {
+  creatorUI?.dispose();
   creatorUI = null;
+
+  saveLastSession({
+    roomCode,
+    playerToken,
+    name: appearance.name,
+    savedAt: Date.now()
+  });
 
   const newUrl = `${window.location.pathname}?room=${encodeURIComponent(roomCode)}`;
   window.history.replaceState(null, '', newUrl);
@@ -61,96 +130,133 @@ function enterGameWorld(socket: Socket, roomCode: string, playerId: string) {
   const hudLayer = document.getElementById('hud-layer')!;
 
   activeEngine = new GameEngine(viewport, socket, playerId);
-  new GameHUD(hudLayer, socket, activeEngine, roomCode, playerId, () => {
+  const hud = new GameHUD(hudLayer, socket, activeEngine, roomCode, playerId, () => {
+    hud.dispose();
     activeEngine?.dispose();
     activeEngine = null;
     socket.disconnect();
     activeSocket = null;
+    // Refresh the Continue timestamp/name for the realm just left.
+    const last = loadLastSession();
+    if (last && last.roomCode === roomCode) {
+      saveLastSession({ ...last, name: appearance.name, savedAt: Date.now() });
+    }
     showCreator(roomCode);
   });
 }
 
+type RoomResponse = { ok: boolean; roomCode?: string; playerId?: string; error?: string };
+
+/** Shared create/join/continue flow. Resolves true once in-world. */
+function requestRoom(
+  event: 'create_room' | 'join_room',
+  payload: { playerToken: string; appearance: ExtendedAppearance; roomCode?: string }
+): Promise<boolean> {
+  unlockAudio();
+  const socket = connectSocket();
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    const timeout = setTimeout(() => {
+      creatorUI?.setStatus('Could not reach multiplayer server. Make sure server is running.');
+      finish(false);
+    }, 8000);
+
+    socket.once('connect', () => {
+      socket.emit(event, payload, (res: RoomResponse) => {
+        clearTimeout(timeout);
+        if (res.ok && res.roomCode && res.playerId) {
+          enterGameWorld(socket, res.roomCode, res.playerId, payload.playerToken, payload.appearance);
+          finish(true);
+        } else {
+          const error = res.error || 'Failed to enter realm.';
+          // A Continue target that no longer exists should not be offered again.
+          if (/no realm found/i.test(error)) {
+            clearLastSession();
+            window.history.replaceState(null, '', window.location.pathname);
+            showCreator('');
+            creatorUI?.setStatus(`${error} Your saved Continue entry was cleared.`);
+          } else {
+            creatorUI?.setStatus(error);
+          }
+          finish(false);
+        }
+      });
+    });
+    socket.once('connect_error', () => {
+      clearTimeout(timeout);
+      creatorUI?.setStatus('Could not reach multiplayer server. Make sure server is running.');
+      finish(false);
+    });
+  });
+}
+
 function showCreator(prefillRoom: string) {
+  const last = loadLastSession();
   creatorUI = new CharacterCreatorUI(
     appRoot,
     prefillRoom,
-    async (appearance: CharacterAppearance) => {
-      soundEngine.unlock();
-      const socket = connectSocket();
-      const playerToken = getOrCreatePlayerToken();
-
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(() => {
-          creatorUI?.setStatus('Could not reach multiplayer server. Make sure server is running.');
-          resolve();
-        }, 6000);
-
-        socket.once('connect', () => {
-          clearTimeout(timeout);
-          socket.emit(
-            'create_room',
-            { playerToken, appearance },
-            (res: { ok: boolean; roomCode?: string; playerId?: string; error?: string }) => {
-              if (res.ok && res.roomCode && res.playerId) {
-                enterGameWorld(socket, res.roomCode, res.playerId);
-              } else {
-                creatorUI?.setStatus(res.error || 'Failed to create room.');
-              }
-              resolve();
-            }
-          );
-        });
-      });
-    },
-    async (code: string, appearance: CharacterAppearance) => {
-      soundEngine.unlock();
-      const socket = connectSocket();
-      const playerToken = getOrCreatePlayerToken();
-
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(() => {
-          creatorUI?.setStatus('Could not reach multiplayer server. Make sure server is running.');
-          resolve();
-        }, 6000);
-
-        socket.once('connect', () => {
-          clearTimeout(timeout);
-          socket.emit(
-            'join_room',
-            { roomCode: code, playerToken, appearance },
-            (res: { ok: boolean; roomCode?: string; playerId?: string; error?: string }) => {
-              if (res.ok && res.roomCode && res.playerId) {
-                enterGameWorld(socket, res.roomCode, res.playerId);
-              } else {
-                creatorUI?.setStatus(res.error || 'Failed to join room.');
-              }
-              resolve();
-            }
-          );
-        });
-      });
+    (appearance) =>
+      requestRoom('create_room', { playerToken: getOrCreatePlayerToken(), appearance }),
+    (code, appearance) =>
+      requestRoom('join_room', {
+        roomCode: code,
+        playerToken: getOrCreatePlayerToken(),
+        appearance
+      }),
+    {
+      continueInfo: last
+        ? { roomCode: last.roomCode, name: last.name, savedAt: last.savedAt }
+        : null,
+      onContinue: last
+        ? (appearance) =>
+            requestRoom('join_room', {
+              roomCode: last.roomCode,
+              playerToken: last.playerToken,
+              appearance
+            })
+        : undefined
     }
   );
 }
 
 async function bootstrap() {
+  applyEoSettingsToDocument(loadEoSettings());
   appRoot.innerHTML = `
-    <div style="width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:radial-gradient(circle,#1b172c 0%,#08090f 75%);gap:14px;">
-      <h1 class="serif" style="color:#fde68a;letter-spacing:0.2em;margin:0;">ETERNAL OATH</h1>
-      <div style="color:#d4af37;font-size:0.85rem;letter-spacing:0.15em;">SUMMONING 3D REALM ASSETS...</div>
-      <div style="width:320px;height:8px;background:rgba(255,255,255,0.08);border:1px solid rgba(212,175,55,0.4);border-radius:4px;overflow:hidden;">
-        <div id="asset-progress-bar" style="width:0%;height:100%;background:linear-gradient(90deg,#b88923,#fde68a);transition:width 0.12s;"></div>
-      </div>
-      <div id="asset-progress-text" style="color:#9ca3af;font-size:0.78rem;">0 / 70 models</div>
+    <div class="loading-screen">
+      <div class="menu-eyebrow">Two Souls, One Destiny</div>
+      <h1 class="serif loading-title">ETERNAL OATH</h1>
+      <div class="loading-sub">SUMMONING THE REALM</div>
+      <div class="loading-track"><div id="asset-progress-bar" class="loading-bar"></div></div>
+      <div id="asset-progress-text" class="loading-text">Preparing…</div>
+      <div id="asset-load-error"></div>
     </div>
   `;
 
-  await assetManager.preloadAll((loaded, total) => {
-    const bar = document.getElementById('asset-progress-bar');
-    const txt = document.getElementById('asset-progress-text');
-    if (bar) bar.style.width = `${Math.round((loaded / total) * 100)}%`;
-    if (txt) txt.textContent = `${loaded} / ${total} 3D models & HDRI loaded`;
-  });
+  try {
+    await assetManager.preloadAll((loaded, total) => {
+      const bar = document.getElementById('asset-progress-bar');
+      const txt = document.getElementById('asset-progress-text');
+      if (bar) bar.style.width = `${Math.round((loaded / total) * 100)}%`;
+      if (txt) txt.textContent = `${loaded} / ${total} models & textures loaded`;
+    });
+  } catch {
+    const err = document.getElementById('asset-load-error');
+    if (err) {
+      err.innerHTML = `
+        <p class="loading-error">Some realm assets could not be loaded. Check your connection and try again.</p>
+        <button class="primary-btn loading-retry" id="btn-retry-load">Retry</button>`;
+      document.getElementById('btn-retry-load')?.addEventListener('click', () => {
+        window.location.reload();
+      });
+    }
+    return;
+  }
 
   showCreator(initialRoom);
 }

@@ -474,12 +474,55 @@ export const BOOTS: Record<BootsId, { id: BootsId; name: string; rarity: LootRar
   shadow_treads: { id: 'shadow_treads', name: 'Nightveil Treads', rarity: 'epic', defense: 5 }
 };
 
+// Indices 0..4 are the original styles (saved appearances keep their look);
+// 5..11 were appended for the expanded character creator. Server clamps 0..11.
 export const HAIR_STYLES = [
   'Noble Sweep',
   'Flowing Locks',
   'Twin Braids',
   'Ashen Bob',
-  'Crowned Mane'
+  'Crowned Mane',
+  'Warrior Topknot',
+  'Moonlit Ponytail',
+  'Shaved Sides',
+  'Wild Curls',
+  'Braided Crown',
+  'Ashen Undercut',
+  'Veiled Waves'
+];
+
+// CharacterAppearance.accessory index (0 = none). Server clamps 0..7.
+export const ACCESSORIES = [
+  'None',
+  'Silver Circlet',
+  'Oath Pendant',
+  'Raven Feather',
+  'Moon Earring',
+  'Battle Scarf',
+  'Rune Brooch',
+  'Crimson Ribbon'
+];
+
+export const CLOAK_COLORS = [
+  { name: 'Oath Crimson', hex: '#4c1d24' },
+  { name: 'Midnight Veil', hex: '#17153b' },
+  { name: 'Forest Shroud', hex: '#1e3327' },
+  { name: 'Ashen Grey', hex: '#3a3f47' },
+  { name: 'Royal Gold', hex: '#8a6d2f' },
+  { name: 'Frost Silver', hex: '#9fb4c7' },
+  { name: 'Ember Orange', hex: '#7c3a17' },
+  { name: 'Violet Dusk', hex: '#3b2a5d' }
+];
+
+export const OUTFIT_COLORS = [
+  { name: 'Slate Plate', hex: '#525b6e' },
+  { name: 'Wanderer Leather', hex: '#4a3b32' },
+  { name: 'Astral Velvet', hex: '#1e2942' },
+  { name: 'Shadow Silk', hex: '#22242c' },
+  { name: 'Ashen Iron', hex: '#2b292c' },
+  { name: 'Moss Woven', hex: '#3d4a35' },
+  { name: 'Crimson Cloth', hex: '#5d2430' },
+  { name: 'Ivory Ceremonial', hex: '#cbbfa5' }
 ];
 
 export const HAIR_COLORS = [

@@ -79,3 +79,37 @@ Because **ETERNAL OATH** runs both the game client and the Socket.IO server from
 - `1 / 2 / 3`: Emotes (Wave, Sit, Point)
 - `Tab`: Equipment, Weapon Forge, Attributes & World Progress
 - `Escape`: Pause Menu
+
+---
+
+## Premium Transformation v2 (`transformation/premium-v2`)
+
+A full presentation/gameplay transformation preserving multiplayer, progression,
+bosses, classes and saves. See `docs/AUDIT_AND_UPGRADE_PLAN.md` for the audit and
+honest gaps, and the delivery notes for verification results.
+
+- **Visuals**: dark-fantasy art direction (deep green/charcoal/weathered stone/
+  dark silver/antique gold/subtle crimson), blue-grey region fog, candle/moonlight
+  balance, player-following shadow frustum, denser instanced world dressing,
+  per-region atmosphere particles (embers/fireflies/ash), dielectric water,
+  Low/Medium/High/Ultra presets + adaptive quality.
+- **Character studio**: main menu (Continue/New Adventure/Character/Multiplayer/
+  Settings/Credits), drag-rotate/pinch-zoom 3D preview, 12 hairstyle variants,
+  14 hair colours, 10 skin tones with undertones, 10 eye colours, accessories,
+  outfit/cloak colours, reset, persistent appearance synced in co-op.
+  Note: hairstyles/accessories/cloak are procedural attachments over the bundled
+  CC0 stylised models — premium stylised polish, not photorealistic characters.
+- **Gameplay feel**: analog walk/jog/sprint (server-scaled), accel/decel shaping,
+  backstep, parry ring, input buffering, over-shoulder camera with collision
+  pull-in, lock-on switching (Z/X), telegraph rings on every enemy/boss wind-up,
+  boss phase auras, damage-number + reduced-shake settings.
+- **Server**: payload sanitisation, per-socket rate limits, connection caps,
+  structured logging, richer `/api/health`, graceful SIGTERM shutdown saving
+  rooms, enemy/boss AI discipline (target stickiness, anti-kite, phase specials).
+  Still authoritative for damage/loot/progression; file persistence remains
+  (Postgres/accounts are a future phase).
+- **Audio**: fully procedural WebAudio — region ambience, exploration/combat
+  music crossfade, footsteps, UI sounds, music/SFX volume settings. No
+  unlicensed music files.
+- **Controls added**: Alt walk, G / Shift+LMB heavy, Z/X lock switch, wheel zoom
+  (flick while locked = switch target), mobile SWAP weapon + hold-to-charge.

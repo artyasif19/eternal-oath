@@ -2,15 +2,18 @@ import { Server } from 'socket.io';
 import {
   AnimState,
   ArmorId,
+  BodyBuild,
   BootsId,
   BossState,
   CharacterAppearance,
   ChestState,
+  ClassId,
   CollectibleState,
   CombatActionType,
   CoopDoorState,
   EmoteType,
   EnemyState,
+  Gender,
   GlovesId,
   HelmetId,
   PlayerMoveInput,
@@ -84,6 +87,193 @@ function uid(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${nextIdCounter}`;
 }
 
+// ---------------------------------------------------------------------------
+// Input sanitization. The server is authoritative: clients only ever send
+// intent (move axes, action names, appearance choices). Every value that
+// arrives over a socket is treated as hostile until it passes through here.
+// Damage, loot, XP and positions are never accepted from the client.
+// ---------------------------------------------------------------------------
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function clampInt(v: unknown, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(v)));
+}
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(min, Math.min(max, v));
+}
+
+function sanitizeHexColor(v: unknown, fallback: string): string {
+  return typeof v === 'string' && HEX_COLOR_RE.test(v) ? v.toLowerCase() : fallback;
+}
+
+function sanitizeName(v: unknown): string {
+  if (typeof v !== 'string') return 'Ashen Wanderer';
+  // Letters/numbers (any script), spaces and a few name punctuation marks.
+  // Strips control chars and HTML metacharacters so the name is safe to
+  // render anywhere, then caps length.
+  const cleaned = v
+    .replace(/[^\p{L}\p{N} .'_’-]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 20)
+    .trim();
+  return cleaned.length >= 1 ? cleaned : 'Ashen Wanderer';
+}
+
+function enumKey<T extends string>(table: Record<string, unknown>, v: unknown, fallback: T): T {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(table, v)
+    ? (v as T)
+    : fallback;
+}
+
+/** Validate/normalize a client-supplied appearance; never throws. */
+export function sanitizeAppearance(raw: unknown): CharacterAppearance {
+  const a: Record<string, unknown> = isRecord(raw) ? raw : {};
+  const classId = enumKey<ClassId>(CLASSES, a.classId, 'knight');
+  const cls = CLASSES[classId];
+  const appearance: CharacterAppearance = {
+    gender: a.gender === 'female' ? ('female' as Gender) : 'male',
+    name: sanitizeName(a.name),
+    hairStyle: clampInt(a.hairStyle, 0, 11, 0),
+    hairColor: sanitizeHexColor(a.hairColor, '#18181f'),
+    skinTone: sanitizeHexColor(a.skinTone, '#e2b698'),
+    facePreset: clampInt(a.facePreset, 0, 3, 0),
+    eyeShape: clampInt(a.eyeShape, 0, 2, 0),
+    eyeColor: sanitizeHexColor(a.eyeColor, '#38bdf8'),
+    facialHair: clampInt(a.facialHair, 0, 3, 0),
+    bodyBuild: (['slender', 'balanced', 'broad'].includes(a.bodyBuild as string)
+      ? a.bodyBuild
+      : 'balanced') as BodyBuild,
+    armorPreset: enumKey<ArmorId>(ARMORS, a.armorPreset, cls.startingArmor),
+    classId,
+    startingWeapon: enumKey<WeaponId>(WEAPONS, a.startingWeapon, cls.startingWeapon),
+    startingShield: enumKey<ShieldId>(SHIELDS, a.startingShield, cls.startingShield)
+  };
+  // Optional additive fields: only carried through when well-formed, so old
+  // clients/saves without them stay byte-compatible.
+  if (typeof a.cloakColor === 'string' && HEX_COLOR_RE.test(a.cloakColor)) {
+    appearance.cloakColor = a.cloakColor.toLowerCase();
+  }
+  if (typeof a.outfitColor === 'string' && HEX_COLOR_RE.test(a.outfitColor)) {
+    appearance.outfitColor = a.outfitColor.toLowerCase();
+  }
+  if (typeof a.accessory === 'number' && Number.isFinite(a.accessory)) {
+    appearance.accessory = clampInt(a.accessory, 0, 7, 0);
+  }
+  return appearance;
+}
+
+/** Reconnect token: opaque client-generated id. Returns null if malformed. */
+export function sanitizePlayerToken(raw: unknown): string | null {
+  return typeof raw === 'string' && TOKEN_RE.test(raw) ? raw : null;
+}
+
+/**
+ * Validate/normalize movement intent. Axes are clamped to unit magnitude so
+ * a tampered client cannot exceed the server-side speed cap; cameraYaw is
+ * wrapped to [-PI, PI]. No client position is ever read.
+ */
+export function sanitizeMoveInput(raw: unknown): PlayerMoveInput {
+  const i: Record<string, unknown> = isRecord(raw) ? raw : {};
+  let moveX = clampNum(i.moveX, -1, 1, 0);
+  let moveZ = clampNum(i.moveZ, -1, 1, 0);
+  const mag = Math.hypot(moveX, moveZ);
+  if (mag > 1) {
+    moveX /= mag;
+    moveZ /= mag;
+  }
+  const yawRaw = typeof i.cameraYaw === 'number' && Number.isFinite(i.cameraYaw) ? i.cameraYaw : 0;
+  const cameraYaw = Math.atan2(Math.sin(yawRaw), Math.cos(yawRaw));
+  return {
+    moveX,
+    moveZ,
+    cameraYaw,
+    sprint: i.sprint === true,
+    jump: i.jump === true,
+    blocking: i.blocking === true,
+    lockTargetId:
+      typeof i.lockTargetId === 'string' && ID_RE.test(i.lockTargetId) ? i.lockTargetId : null
+  };
+}
+
+export const COMBAT_ACTIONS: ReadonlySet<string> = new Set([
+  'light_attack',
+  'heavy_attack',
+  'charged_attack',
+  'dodge',
+  'special_ability',
+  'use_potion',
+  'eternal_bond',
+  'cycle_weapon'
+]);
+
+export const EMOTES: ReadonlySet<string> = new Set(['wave', 'sit', 'point']);
+export const EQUIP_KINDS: ReadonlySet<string> = new Set([
+  'weapon',
+  'shield',
+  'helmet',
+  'armor',
+  'gloves',
+  'boots'
+]);
+export const ALLOCATABLE_STATS: ReadonlySet<string> = new Set([
+  'vigor',
+  'strength',
+  'dexterity',
+  'intelligence'
+]);
+
+/** Chat text: plain text only, length-capped, control/HTML chars stripped. */
+export function sanitizeChatText(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
+    .trim();
+  return cleaned.length >= 1 ? cleaned : null;
+}
+
+/** Server-internal AI bookkeeping (never sent in snapshots). */
+interface AiMemory {
+  /** Total windup duration, for telegraph progress. */
+  windupTotal: number;
+  /** Seconds until the next special/closing attack is allowed. */
+  specialCooldown: number;
+  /** Seconds of post-stagger poise (stagger builds at half rate). */
+  poiseTimer: number;
+  /** How long the current target has stayed at kiting range. */
+  kiteTimer: number;
+  /** Boss: signature attack queued by a phase transition. */
+  pendingSpecial: boolean;
+  /** Boss: last attack used, to avoid monotonous repeats. */
+  lastAttack: string;
+  repeatCount: number;
+}
+
+function freshAiMemory(): AiMemory {
+  return {
+    windupTotal: 0,
+    specialCooldown: 0,
+    poiseTimer: 0,
+    kiteTimer: 0,
+    pendingSpecial: false,
+    lastAttack: '',
+    repeatCount: 0
+  };
+}
+
 export class GameRoom {
   public readonly roomCode: string;
   public readonly createdAt: number;
@@ -109,6 +299,8 @@ export class GameRoom {
   };
 
   private socketToPlayer: Map<string, SocketBinding> = new Map();
+  private enemyAi: Map<string, AiMemory> = new Map();
+  private bossAi: Map<string, AiMemory> = new Map();
   private tickHandle: NodeJS.Timeout | null = null;
   private lastTickTime = Date.now();
   private tickCounter = 0;
@@ -120,8 +312,16 @@ export class GameRoom {
 
     if (saved) {
       this.createdAt = saved.createdAt;
-      this.players = saved.players.map((p) => ({
+      this.players = saved.players.slice(0, 2).map((p) => ({
         ...p,
+        // Re-sanitize persisted appearance so a hand-edited/corrupt save
+        // cannot inject markup or out-of-range presets into snapshots.
+        appearance: sanitizeAppearance(p.appearance),
+        pos:
+          p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.y) && Number.isFinite(p.pos.z)
+            ? p.pos
+            : { x: 0, y: 0, z: 16 },
+        hp: clampNum(p.hp, 1, Math.max(1, p.maxHp || 1), p.maxHp || 100),
         gold: p.gold ?? 0,
         equippedShield: p.equippedShield || ('none' as ShieldId),
         equippedHelmet: p.equippedHelmet || ('none' as HelmetId),
@@ -197,9 +397,14 @@ export class GameRoom {
 
   public joinPlayer(
     socketId: string,
-    playerToken: string,
-    appearance: CharacterAppearance
+    rawPlayerToken: string,
+    rawAppearance: CharacterAppearance
   ): { ok: true; player: PlayerState } | { ok: false; error: string } {
+    const playerToken = sanitizePlayerToken(rawPlayerToken);
+    if (!playerToken) {
+      return { ok: false, error: 'Invalid soul token. Refresh the page and try again.' };
+    }
+    const appearance = sanitizeAppearance(rawAppearance);
     // Reconnecting an existing disconnected player by token (or updating same-socket)
     const existing = this.players.find((p) => p.playerToken === playerToken);
     if (existing && (!existing.connected || this.players.length >= 2)) {
@@ -366,6 +571,9 @@ export class GameRoom {
     if (p) {
       p.connected = false;
       p.blocking = false;
+      // Neutralize held-input state so a reconnect never inherits a stuck
+      // block/sprint from the dropped socket.
+      binding.input = sanitizeMoveInput(null);
     }
     this.socketToPlayer.delete(socketId);
     this.saveState();
@@ -374,18 +582,35 @@ export class GameRoom {
   public handleMoveInput(socketId: string, input: PlayerMoveInput) {
     const binding = this.socketToPlayer.get(socketId);
     if (!binding) return;
-    binding.input = input;
+    binding.input = sanitizeMoveInput(input);
   }
 
   public handlePing(socketId: string, pingMs: number) {
     const p = this.getPlayerBySocket(socketId);
-    if (p) p.pingMs = Math.max(0, Math.min(999, Math.round(pingMs)));
+    if (p && typeof pingMs === 'number' && Number.isFinite(pingMs)) {
+      p.pingMs = Math.max(0, Math.min(999, Math.round(pingMs)));
+    }
+  }
+
+  /** Minimal identity for server-originated messages (e.g. chat relay). */
+  public getBoundPlayer(socketId: string): { id: string; name: string } | null {
+    const p = this.getPlayerBySocket(socketId);
+    return p ? { id: p.id, name: p.appearance.name } : null;
   }
 
   private getPlayerBySocket(socketId: string): PlayerState | undefined {
     const b = this.socketToPlayer.get(socketId);
     if (!b) return undefined;
     return this.players.find((p) => p.id === b.playerId);
+  }
+
+  private aiFor(map: Map<string, AiMemory>, id: string): AiMemory {
+    let mem = map.get(id);
+    if (!mem) {
+      mem = freshAiMemory();
+      map.set(id, mem);
+    }
+    return mem;
   }
 
   private emitEvent(ev: Omit<WorldEventPacket, 'id'>) {
@@ -396,11 +621,12 @@ export class GameRoom {
   }
 
   public handleCombatAction(socketId: string, action: CombatActionType, aimYaw?: number) {
+    if (!COMBAT_ACTIONS.has(action)) return;
     const p = this.getPlayerBySocket(socketId);
     if (!p || p.dead || p.downed) return;
 
-    if (typeof aimYaw === 'number' && !Number.isNaN(aimYaw)) {
-      p.yaw = aimYaw;
+    if (typeof aimYaw === 'number' && Number.isFinite(aimYaw)) {
+      p.yaw = Math.atan2(Math.sin(aimYaw), Math.cos(aimYaw));
     }
 
     if (action === 'use_potion') {
@@ -684,8 +910,11 @@ export class GameRoom {
       e.stagger = 0;
       e.state = 'recover';
       e.stateTimer = 0.5;
+      // Brief poise so two players cannot chain-stagger-lock an enemy.
+      this.aiFor(this.enemyAi, e.id).poiseTimer = 3.5;
     } else {
-      e.stagger += staggerDmg;
+      const poise = this.aiFor(this.enemyAi, e.id).poiseTimer > 0 ? 0.5 : 1;
+      e.stagger += staggerDmg * poise;
       if (e.stagger >= e.maxStagger) {
         e.stagger = e.maxStagger;
         e.state = 'staggered';
@@ -740,8 +969,10 @@ export class GameRoom {
       b.stagger = 0;
       b.state = 'recover';
       b.stateTimer = 0.7;
+      this.aiFor(this.bossAi, b.id).poiseTimer = 4.5;
     } else {
-      b.stagger += staggerDmg;
+      const poise = this.aiFor(this.bossAi, b.id).poiseTimer > 0 ? 0.5 : 1;
+      b.stagger += staggerDmg * poise;
       if (b.stagger >= b.maxStagger) {
         b.stagger = b.maxStagger;
         b.state = 'staggered';
@@ -753,14 +984,28 @@ export class GameRoom {
     b.hp = Math.max(0, b.hp - finalDmg);
     b.targetPlayerId = attacker.id;
 
-    // Phase transitions
+    // Phase transitions at 60% / 30% HP: brief roar recovery (a breather and
+    // a readable tell), then the boss's signature special is guaranteed next.
     const hpRatio = b.hp / b.maxHp;
-    if (hpRatio <= 0.3 && b.phase < 3) {
-      b.phase = 3;
-      this.emitEvent({ kind: 'toast', title: b.name, message: 'Phase III: Unleashes Abyssal Fury!' });
-    } else if (hpRatio <= 0.6 && b.phase < 2) {
-      b.phase = 2;
-      this.emitEvent({ kind: 'toast', title: b.name, message: 'Phase II: Stance Shattered — Attacks Intensify!' });
+    const newPhase = hpRatio <= 0.3 ? 3 : hpRatio <= 0.6 ? 2 : 1;
+    if (b.hp > 0 && newPhase > b.phase) {
+      b.phase = newPhase as 1 | 2 | 3;
+      const mem = this.aiFor(this.bossAi, b.id);
+      mem.pendingSpecial = true;
+      mem.specialCooldown = 0;
+      if (b.state !== 'staggered') {
+        b.state = 'recover';
+        b.stateTimer = Math.max(b.stateTimer, 0.9);
+        b.telegraph = 0;
+      }
+      this.emitEvent({
+        kind: 'toast',
+        title: b.name,
+        message:
+          b.phase === 3
+            ? 'Phase III: Unleashes Abyssal Fury!'
+            : 'Phase II: Stance Shattered — Attacks Intensify!'
+      });
     }
 
     this.emitEvent({
@@ -871,6 +1116,9 @@ export class GameRoom {
           e.hp = def.maxHp;
           e.stagger = 0;
           e.state = 'patrol';
+          e.telegraph = 0;
+          e.targetPlayerId = null;
+          this.enemyAi.delete(e.id);
           e.pos = { ...e.spawnPos };
         }
         this.emitEvent({
@@ -972,6 +1220,7 @@ export class GameRoom {
   }
 
   public handleEmote(socketId: string, emote: EmoteType) {
+    if (!EMOTES.has(emote)) return;
     const p = this.getPlayerBySocket(socketId);
     if (!p || p.dead || p.downed) return;
     p.animState =
@@ -984,6 +1233,7 @@ export class GameRoom {
     kind: 'weapon' | 'shield' | 'helmet' | 'armor' | 'gloves' | 'boots',
     itemId: string
   ) {
+    if (!EQUIP_KINDS.has(kind) || typeof itemId !== 'string' || !ID_RE.test(itemId)) return;
     const p = this.getPlayerBySocket(socketId);
     if (!p) return;
     if (kind === 'weapon' && p.unlockedWeapons.includes(itemId as WeaponId)) {
@@ -1003,6 +1253,7 @@ export class GameRoom {
   }
 
   public handleUpgradeWeapon(socketId: string, weaponId: WeaponId) {
+    if (typeof weaponId !== 'string' || !Object.prototype.hasOwnProperty.call(WEAPONS, weaponId)) return;
     const p = this.getPlayerBySocket(socketId);
     if (!p || !p.unlockedWeapons.includes(weaponId)) return;
     const current = p.weaponUpgrades[weaponId] || 0;
@@ -1020,6 +1271,7 @@ export class GameRoom {
   }
 
   public handleAllocateStat(socketId: string, stat: keyof PlayerStats) {
+    if (!ALLOCATABLE_STATS.has(stat)) return;
     const p = this.getPlayerBySocket(socketId);
     if (!p || p.skillPoints <= 0) return;
     p.skillPoints -= 1;
@@ -1033,10 +1285,29 @@ export class GameRoom {
 
   private tick() {
     const now = Date.now();
-    const dt = Math.min(0.1, (now - this.lastTickTime) / 1000);
+    // dt is clamped so a stalled event loop can never integrate a huge
+    // movement step (speed/teleport clamp) when it recovers.
+    const dt = Math.max(0, Math.min(0.1, (now - this.lastTickTime) / 1000));
     this.lastTickTime = now;
     this.tickCounter += 1;
 
+    try {
+      this.tickInner(now, dt);
+    } catch (err) {
+      // A single corrupt entity must not crash the room for both players.
+      if (this.tickCounter % 100 === 1) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'room_tick_failed',
+            message: err instanceof Error ? err.message : 'unknown'
+          })
+        );
+      }
+    }
+  }
+
+  private tickInner(now: number, dt: number) {
     this.updateEnvironment(dt);
     this.updatePlayers(dt);
     this.updateCoopDoors();
@@ -1099,6 +1370,13 @@ export class GameRoom {
   private updatePlayers(dt: number) {
     for (const p of this.players) {
       if (!p.connected) continue;
+
+      // Finite-position guard: recover at the shrine rather than letting a
+      // NaN/Infinity poison snapshots, AI distances and saves.
+      if (!Number.isFinite(p.pos.x) || !Number.isFinite(p.pos.y) || !Number.isFinite(p.pos.z)) {
+        this.respawnPlayerAtShrine(p);
+        continue;
+      }
 
       if (p.iFrames > 0) p.iFrames = Math.max(0, p.iFrames - dt);
       if (p.specialCooldown > 0) p.specialCooldown = Math.max(0, p.specialCooldown - dt);
@@ -1187,18 +1465,26 @@ export class GameRoom {
         }
 
         if (mag > 0.08) {
-          const isSprinting = input.sprint && p.stamina > 3 && !p.blocking;
-          const speed = p.blocking ? 3.2 : isSprinting ? 9.4 : 6.1;
+          // Analog magnitude is real: partial stick / Alt-walk (0.42) moves
+          // slower. Sprint only at near-full intent. Server still caps speed.
+          const analog = Math.min(1, Math.max(0.25, mag));
+          const isSprinting = input.sprint && analog > 0.85 && p.stamina > 3 && !p.blocking;
+          const baseSpeed = p.blocking ? 3.2 : isSprinting ? 9.4 : 6.1;
+          const speed = baseSpeed * (isSprinting ? 1 : analog);
           if (isSprinting) {
             p.stamina = Math.max(0, p.stamina - 14 * dt);
           }
           const dirAngle = Math.atan2(input.moveX, input.moveZ) + input.cameraYaw;
           p.pos.x += Math.sin(dirAngle) * speed * dt;
           p.pos.z += Math.cos(dirAngle) * speed * dt;
-          p.yaw = dirAngle;
+          // Ease yaw toward travel direction (shortest arc) instead of snapping.
+          let yawDelta = dirAngle - p.yaw;
+          while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+          while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+          p.yaw += yawDelta * Math.min(1, dt * 14);
 
           if (onGround && p.animTimer <= 0.05) {
-            p.animState = p.blocking ? 'block' : isSprinting ? 'sprint' : 'run';
+            p.animState = p.blocking ? 'block' : isSprinting ? 'sprint' : analog < 0.55 ? 'walk' : 'run';
           }
         } else if (onGround && p.animTimer <= 0.05) {
           p.animState = p.blocking ? 'block' : 'idle';
@@ -1263,6 +1549,8 @@ export class GameRoom {
         b.hp = b.maxHp;
         b.stagger = 0;
         b.phase = 1;
+        b.telegraph = 0;
+        this.bossAi.delete(b.id);
         b.pos = { ...b.arenaCenter };
       }
     }
@@ -1412,14 +1700,26 @@ export class GameRoom {
           e.state = 'patrol';
           e.invisibleTimer = 0;
           e.blocking = false;
+          e.telegraph = 0;
+          e.targetPlayerId = null;
+          this.enemyAi.delete(e.id);
           e.pos = { ...e.spawnPos };
         }
         continue;
       }
 
       const def = ENEMY_DEFS[e.type];
+      const mem = this.aiFor(this.enemyAi, e.id);
+      if (mem.poiseTimer > 0) mem.poiseTimer = Math.max(0, mem.poiseTimer - dt);
+      if (mem.specialCooldown > 0) mem.specialCooldown = Math.max(0, mem.specialCooldown - dt);
       if (e.stateTimer > 0) e.stateTimer = Math.max(0, e.stateTimer - dt);
       if (e.invisibleTimer > 0) e.invisibleTimer = Math.max(0, e.invisibleTimer - dt);
+      // Stagger bleeds off when not being hit, so posture breaks reward
+      // sustained pressure rather than damage dealt minutes apart.
+      if (e.state !== 'staggered' && e.stagger > 0) {
+        e.stagger = Math.max(0, e.stagger - dt * (e.maxStagger * 0.06 + 2));
+      }
+      if (e.state !== 'windup') e.telegraph = 0;
 
       if (e.state === 'staggered') {
         e.blocking = false;
@@ -1447,6 +1747,24 @@ export class GameRoom {
         }
       }
 
+      // Target stickiness: keep hunting the current target unless the other
+      // soul is dramatically closer — prevents flip-flopping between partners.
+      if (nearest && e.targetPlayerId && e.targetPlayerId !== nearest.id) {
+        const current = this.players.find(
+          (pl) => pl.id === e.targetPlayerId && pl.connected && !pl.dead && !pl.downed
+        );
+        if (current) {
+          const curDist = dist2D(e.pos, current.pos);
+          const currentSafe = this.shrines.some(
+            (sh) => sh.lit && dist2D(current.pos, sh.pos) < 10.5
+          );
+          if (!currentSafe && curDist < def.aggroRadius * 1.7 && curDist < nearestDist + 6) {
+            nearest = current;
+            nearestDist = curDist;
+          }
+        }
+      }
+
       if (e.state === 'idle') {
         if (nearest && nearestDist < def.aggroRadius) {
           e.targetPlayerId = nearest.id;
@@ -1466,6 +1784,11 @@ export class GameRoom {
           e.stateTimer = 0.45;
         } else {
           const distHome = dist2D(e.pos, e.spawnPos);
+          // De-aggroed enemies recover while returning to patrol, so
+          // poke-and-run kiting cannot whittle them down risk-free.
+          if (e.hp < e.maxHp) {
+            e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.05 * dt);
+          }
           if (e.stateTimer <= 0) {
             if (Math.random() < 0.3) {
               e.state = 'idle';
@@ -1477,8 +1800,9 @@ export class GameRoom {
               : e.yaw + (Math.random() - 0.5) * 2.4;
             e.stateTimer = 2.2 + Math.random() * 2.0;
           }
-          e.pos.x += Math.sin(e.yaw) * (def.speed * 0.35) * dt;
-          e.pos.z += Math.cos(e.yaw) * (def.speed * 0.35) * dt;
+          const patrolSpeed = def.speed * (distHome > 10 ? 0.75 : 0.35);
+          e.pos.x += Math.sin(e.yaw) * patrolSpeed * dt;
+          e.pos.z += Math.cos(e.yaw) * patrolSpeed * dt;
           if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
           e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
         }
@@ -1486,9 +1810,13 @@ export class GameRoom {
       }
 
       if (!nearest || dist2D(e.pos, e.spawnPos) > 36) {
+        // Leash / lost target: break off and return to patrol (regen above).
         e.state = 'patrol';
+        e.stateTimer = 0;
         e.targetPlayerId = null;
         e.blocking = false;
+        e.telegraph = 0;
+        mem.kiteTimer = 0;
         continue;
       }
 
@@ -1533,11 +1861,29 @@ export class GameRoom {
         // Orc raises shield/axe guard while approaching
         e.blocking = e.type === 'orc' && nearestDist > 3.2 && nearestDist < 8.0;
 
-        // Troll medium-range boulder throw
-        if (e.type === 'troll' && nearestDist > 5.2 && nearestDist < 13 && Math.random() < dt * 0.7) {
+        // Troll medium-range boulder throw (cooldown-gated, telegraphed)
+        if (
+          e.type === 'troll' &&
+          mem.specialCooldown <= 0 &&
+          nearestDist > 5.2 &&
+          nearestDist < 13 &&
+          Math.random() < dt * 0.7
+        ) {
           e.state = 'windup';
           e.attackVariant = 2; // Boulder throw
           e.stateTimer = 0.75;
+          mem.windupTotal = e.stateTimer;
+          mem.specialCooldown = 4.5;
+          continue;
+        }
+
+        // Ranged enemies keep their preferred distance instead of firing
+        // point-blank: back away when a player closes inside 4m.
+        if (e.attackKind === 'ranged' && nearestDist < 4) {
+          e.pos.x -= Math.sin(e.yaw) * def.speed * 0.8 * dt;
+          e.pos.z -= Math.cos(e.yaw) * def.speed * 0.8 * dt;
+          if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
+          e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
           continue;
         }
 
@@ -1546,15 +1892,39 @@ export class GameRoom {
           e.state = 'windup';
           e.attackVariant = Math.random() > 0.55 ? 1 : 0;
           e.stateTimer = e.attackKind === 'ranged' ? 0.65 : e.type === 'troll' ? 0.72 : 0.48;
+          mem.windupTotal = e.stateTimer;
+          mem.kiteTimer = 0;
         } else {
-          e.pos.x += Math.sin(e.yaw) * def.speed * dt;
-          e.pos.z += Math.cos(e.yaw) * def.speed * dt;
+          // Anti-kite: melee enemies gain up to +30% catch-up speed the
+          // longer/farther they are kept at range (still below player
+          // sprint), so indefinite back-pedalling is not a free win.
+          mem.kiteTimer += dt;
+          const catchUp =
+            e.attackKind === 'ranged'
+              ? 1
+              : 1 + Math.min(0.3, Math.max(0, nearestDist - def.attackRange) * 0.02 + mem.kiteTimer * 0.015);
+          e.pos.x += Math.sin(e.yaw) * def.speed * catchUp * dt;
+          e.pos.z += Math.cos(e.yaw) * def.speed * catchUp * dt;
           if (e.type !== 'ghost') resolveWorldCollisions(e.pos, 0.55, this.coopDoors);
           e.pos.y = getTerrainHeight(e.pos.x, e.pos.z);
         }
       } else if (e.state === 'windup') {
-        e.yaw = toTarget;
+        e.telegraph =
+          mem.windupTotal > 0
+            ? Math.max(0, Math.min(1, 1 - e.stateTimer / mem.windupTotal))
+            : 0;
+        // Tracking discipline: enemies turn freely early in the windup but
+        // commit to their swing in the final 40%, so a timed side-dodge
+        // genuinely escapes the arc.
+        if ((e.telegraph ?? 0) < 0.6) {
+          e.yaw = toTarget;
+        } else {
+          const turn = normalizeAngle(toTarget - e.yaw);
+          const maxTurn = 1.6 * dt;
+          e.yaw += Math.max(-maxTurn, Math.min(maxTurn, turn));
+        }
         if (e.stateTimer <= 0) {
+          e.telegraph = 0;
           e.state = 'attack';
           e.stateTimer = 0.32;
           e.invisibleTimer = 0;
@@ -1634,6 +2004,27 @@ export class GameRoom {
         }
       }
     }
+
+    // Separation: living enemies gently push apart so packs surround the
+    // players instead of stacking into a single overlapping blob.
+    for (let i = 0; i < this.enemies.length; i++) {
+      const a = this.enemies[i];
+      if (a.state === 'dead' || a.state === 'staggered') continue;
+      for (let j = i + 1; j < this.enemies.length; j++) {
+        const b = this.enemies[j];
+        if (b.state === 'dead' || b.state === 'staggered') continue;
+        const dx = b.pos.x - a.pos.x;
+        const dz = b.pos.z - a.pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 0.001 && d < 1.3) {
+          const push = ((1.3 - d) / d) * 0.5 * dt * 2.2;
+          a.pos.x -= dx * push;
+          a.pos.z -= dz * push;
+          b.pos.x += dx * push;
+          b.pos.z += dz * push;
+        }
+      }
+    }
   }
 
   private updateBosses(dt: number) {
@@ -1666,7 +2057,14 @@ export class GameRoom {
         continue;
       }
 
+      const mem = this.aiFor(this.bossAi, b.id);
+      if (mem.poiseTimer > 0) mem.poiseTimer = Math.max(0, mem.poiseTimer - dt);
+      if (mem.specialCooldown > 0) mem.specialCooldown = Math.max(0, mem.specialCooldown - dt);
       if (b.stateTimer > 0) b.stateTimer = Math.max(0, b.stateTimer - dt);
+      if (b.state !== 'staggered' && b.stagger > 0) {
+        b.stagger = Math.max(0, b.stagger - dt * (b.maxStagger * 0.045 + 1.5));
+      }
+      if (b.state !== 'windup') b.telegraph = 0;
 
       if (b.state === 'intro') {
         if (b.stateTimer <= 0) b.state = 'chase';
@@ -1683,6 +2081,9 @@ export class GameRoom {
           b.hp = b.maxHp;
           b.stagger = 0;
           b.phase = 1;
+          b.telegraph = 0;
+          b.targetPlayerId = null;
+          this.bossAi.delete(b.id);
           b.pos = { ...b.arenaCenter };
         }
         continue;
@@ -1706,30 +2107,68 @@ export class GameRoom {
           target = p;
         }
       }
+      // Stick to the current target unless the partner is much closer, so
+      // the boss commits to a soul instead of ping-ponging every tick.
+      if (b.targetPlayerId && b.targetPlayerId !== target.id) {
+        const current = playersInArena.find((pl) => pl.id === b.targetPlayerId);
+        if (current) {
+          const curDist = dist2D(b.pos, current.pos);
+          if (curDist < bestDist + 5) {
+            target = current;
+            bestDist = curDist;
+          }
+        }
+      }
       b.targetPlayerId = target.id;
       const toTarget = Math.atan2(target.pos.x - b.pos.x, target.pos.z - b.pos.z);
 
       if (b.state === 'chase') {
         b.yaw = toTarget;
         const engageRange = b.id === 'queen_of_shadows' ? 11.5 : 4.2;
-        if (bestDist <= engageRange) {
-          this.chooseBossAttack(b, bestDist);
+        // Track kiting: target held at long range for a sustained period.
+        if (bestDist > 10) mem.kiteTimer += dt;
+        else mem.kiteTimer = Math.max(0, mem.kiteTimer - dt * 2);
+
+        if (mem.pendingSpecial && bestDist <= engageRange + 4) {
+          // Phase-transition signature attack, with a long readable tell.
+          mem.pendingSpecial = false;
+          this.chooseBossAttack(b, bestDist, true);
+        } else if (
+          mem.kiteTimer > 4 &&
+          mem.specialCooldown <= 0 &&
+          b.id !== 'queen_of_shadows'
+        ) {
+          // Anti-kite closing special (wave/pounce per boss identity),
+          // long telegraph + cooldown so it pressures without being unfair.
+          mem.kiteTimer = 0;
+          mem.specialCooldown = 7;
+          this.chooseBossAttack(b, bestDist, true);
+        } else if (bestDist <= engageRange) {
+          mem.kiteTimer = 0;
+          this.chooseBossAttack(b, bestDist, false);
         } else {
-          const speed = def.speed * (b.phase >= 2 ? 1.18 : 1.0);
+          const catchUp = 1 + Math.min(0.35, Math.max(0, bestDist - engageRange) * 0.025);
+          const speed = def.speed * (b.phase >= 2 ? 1.18 : 1.0) * catchUp;
           b.pos.x += Math.sin(b.yaw) * speed * dt;
           b.pos.z += Math.cos(b.yaw) * speed * dt;
-          // Keep inside arena
-          const fromCenter = dist2D(b.pos, b.arenaCenter);
-          if (fromCenter > b.arenaRadius - 1.5) {
-            const back = Math.atan2(b.arenaCenter.x - b.pos.x, b.arenaCenter.z - b.pos.z);
-            b.pos.x += Math.sin(back) * 2 * dt;
-            b.pos.z += Math.cos(back) * 2 * dt;
-          }
+          this.clampBossToArena(b);
           b.pos.y = getTerrainHeight(b.pos.x, b.pos.z);
         }
       } else if (b.state === 'windup') {
-        b.yaw = toTarget;
+        b.telegraph =
+          mem.windupTotal > 0
+            ? Math.max(0, Math.min(1, 1 - b.stateTimer / mem.windupTotal))
+            : 0;
+        // Commit late in the windup (see enemy tracking discipline).
+        if ((b.telegraph ?? 0) < 0.55) {
+          b.yaw = toTarget;
+        } else {
+          const turn = normalizeAngle(toTarget - b.yaw);
+          const maxTurn = 1.1 * dt;
+          b.yaw += Math.max(-maxTurn, Math.min(maxTurn, turn));
+        }
         if (b.stateTimer <= 0) {
+          b.telegraph = 0;
           this.executeBossAttack(b, playersInArena);
         }
       } else if (b.state === 'attack') {
@@ -1745,10 +2184,44 @@ export class GameRoom {
     }
   }
 
-  private chooseBossAttack(b: BossState, targetDist: number) {
+  /** Hard-clamp a boss inside its arena (chase, pounce, knockback-safe). */
+  private clampBossToArena(b: BossState) {
+    const fromCenter = dist2D(b.pos, b.arenaCenter);
+    const maxR = Math.max(1, b.arenaRadius - 1.5);
+    if (fromCenter > maxR) {
+      const scale = maxR / fromCenter;
+      b.pos.x = b.arenaCenter.x + (b.pos.x - b.arenaCenter.x) * scale;
+      b.pos.z = b.arenaCenter.z + (b.pos.z - b.arenaCenter.z) * scale;
+    }
+  }
+
+  /**
+   * Pick the next attack. `signature` forces the boss's identity special
+   * (phase transition / anti-kite) with a longer telegraph. Normal picks
+   * avoid repeating the same attack three times running; phase 3 winds up
+   * slightly faster but never below a readable 0.5s tell.
+   */
+  private chooseBossAttack(b: BossState, targetDist: number, signature: boolean) {
+    const mem = this.aiFor(this.bossAi, b.id);
     b.state = 'windup';
     const r = Math.random();
-    if (b.id === 'queen_of_shadows') {
+    if (signature) {
+      b.currentAttack =
+        b.id === 'queen_of_shadows'
+          ? b.phase >= 3
+            ? 'constellation_rain'
+            : 'void_orb_volley'
+          : b.id === 'ashen_warden'
+            ? 'fire_wave'
+            : b.id === 'hollow_beast'
+              ? targetDist > 7
+                ? 'shadow_pounce'
+                : 'howl_barrage'
+              : b.phase >= 3
+                ? 'cataclysm_slam'
+                : 'crimson_wave';
+      b.stateTimer = 0.95;
+    } else if (b.id === 'queen_of_shadows') {
       b.currentAttack = targetDist < 4.5 && r < 0.45 ? 'eclipse_nova' : b.phase >= 2 && r > 0.65 ? 'constellation_rain' : 'void_orb_volley';
       b.stateTimer = 0.72;
     } else if (b.id === 'ashen_warden') {
@@ -1767,6 +2240,29 @@ export class GameRoom {
           : 'imperial_cleave';
       b.stateTimer = b.currentAttack === 'cataclysm_slam' ? 0.92 : 0.68;
     }
+
+    if (!signature && b.currentAttack === mem.lastAttack && mem.repeatCount >= 2) {
+      // Break monotony with the boss's basic strike.
+      b.currentAttack =
+        b.id === 'queen_of_shadows'
+          ? 'void_orb_volley'
+          : b.id === 'ashen_warden'
+            ? 'cinder_sweep'
+            : b.id === 'hollow_beast'
+              ? 'feral_claw'
+              : 'imperial_cleave';
+    }
+    if (b.currentAttack === mem.lastAttack) mem.repeatCount += 1;
+    else {
+      mem.lastAttack = b.currentAttack;
+      mem.repeatCount = 1;
+    }
+
+    if (b.phase === 3 && !signature) {
+      b.stateTimer = Math.max(0.5, b.stateTimer * 0.88);
+    }
+    mem.windupTotal = b.stateTimer;
+    b.telegraph = 0;
   }
 
   private executeBossAttack(b: BossState, playersInArena: PlayerState[]) {
@@ -1820,6 +2316,7 @@ export class GameRoom {
     if (atk === 'shadow_pounce') {
       b.pos.x += Math.sin(b.yaw) * 4.5;
       b.pos.z += Math.cos(b.yaw) * 4.5;
+      this.clampBossToArena(b);
       b.pos.y = getTerrainHeight(b.pos.x, b.pos.z);
     }
 

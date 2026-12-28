@@ -23,13 +23,15 @@ import {
   WorldEventPacket
 } from '../../../shared/types';
 import { FloatingDamageUI, GameEngine, ProjectedLabel } from '../game/GameEngine';
-import { soundEngine } from '../audio/soundEngine';
+import { detectDeviceCapabilities } from '../game/graphicsSettings';
 import {
-  detectDeviceCapabilities,
-  GraphicsQualityMode,
-  loadUserSettings,
-  saveUserSettings
-} from '../game/graphicsSettings';
+  EO_SETTINGS_EVENT,
+  EoSettings,
+  applyEoSettingsToDocument,
+  bindSettingsPanel,
+  loadEoSettings,
+  settingsPanelHTML
+} from './CharacterCreator';
 import { MobileControlsUI } from './MobileControls';
 
 export class GameHUD {
@@ -53,6 +55,14 @@ export class GameHUD {
   private tunnelStatus: string = 'starting';
   private netPollTimer: number | null = null;
 
+  private settings: EoSettings = loadEoSettings();
+  private onSettingsChanged = (e: Event) => {
+    this.settings = (e as CustomEvent<EoSettings>).detail;
+    applyEoSettingsToDocument(this.settings);
+  };
+  private onWindowResize = () => this.updateMobileVisibility();
+  private lastPartyHtml = '';
+  private lastLabelsHtml = '';
   private bannerTimeout: number | null = null;
   private activeBanner: { title: string; message: string } | null = null;
   private lastSnapshot: RoomSnapshot | null = null;
@@ -72,18 +82,26 @@ export class GameHUD {
     this.localPlayerId = localPlayerId;
     this.onLeaveGame = onLeaveGame;
 
+    applyEoSettingsToDocument(this.settings);
+    window.addEventListener(EO_SETTINGS_EVENT, this.onSettingsChanged);
     this.buildStaticShell();
     this.mobileUI = new MobileControlsUI(this.hudRoot, this.engine);
     this.updateMobileVisibility();
     this.tryLockLandscape();
     this.fetchNetworkInfo();
-    window.addEventListener('resize', () => this.updateMobileVisibility());
+    window.addEventListener('resize', this.onWindowResize);
 
     this.engine.onSnapshot = (snap, labels, floats, prompt) => {
       this.lastSnapshot = snap;
       this.updateHUD(snap, labels, floats, prompt);
     };
 
+    this.socket.on('server_error', (err: { code?: string; message?: string }) => {
+      if (err?.message) this.showBanner('THE OATH FALTERS', err.message, '#e07b39');
+    });
+    this.socket.on('chat_message', (msg: { name?: string; text?: string }) => {
+      if (msg?.text) this.showBanner(msg.name || 'Bound Soul', msg.text);
+    });
     this.engine.onWorldEvent = (ev) => {
       this.handleEvent(ev);
     };
@@ -227,7 +245,19 @@ export class GameHUD {
     this.hudRoot.innerHTML = `
       <div id="world-labels-layer"></div>
       <div id="floating-dmg-layer"></div>
+      <div id="low-hp-vignette" class="low-hp-vignette" aria-hidden="true"></div>
       <div id="center-reticle" class="center-reticle"></div>
+
+      <!-- Compass: character heading + partner / boss / shrine bearings -->
+      <div id="compass" class="compass" aria-hidden="true">
+        <div class="compass-window">
+          <div id="compass-strip" class="compass-strip"></div>
+          <div id="compass-shrine" class="compass-marker marker-shrine" title="Nearest unlit shrine">S</div>
+          <div id="compass-boss" class="compass-marker marker-boss" title="Next Curse Bearer">B</div>
+          <div id="compass-partner" class="compass-marker marker-partner" title="Bound partner">P</div>
+          <div class="compass-needle"></div>
+        </div>
+      </div>
 
       <!-- Portrait Mobile Guard -->
       <div id="rotate-overlay" class="rotate-overlay">
@@ -244,6 +274,8 @@ export class GameHUD {
           <span>Realm: <strong style="color:var(--gold-bright);letter-spacing:0.1em;">${this.roomCode}</strong></span>
           <span id="ping-label" style="color:var(--text-dim);">-- ms</span>
           <button id="btn-copy-invite" class="secondary-btn" style="padding:3px 9px;font-size:0.74rem;border-color:var(--gold);">Copy Invite Link</button>
+          <button id="btn-open-inv" class="secondary-btn hud-menu-btn">Gear</button>
+          <button id="btn-open-pause" class="secondary-btn hud-menu-btn">Menu</button>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <div id="region-banner" class="region-pill">The Forgotten Kingdom</div>
@@ -252,6 +284,7 @@ export class GameHUD {
         <div id="quest-card" class="quest-card">
           <div style="color:var(--gold-bright);font-weight:600;">Oath of Two Souls</div>
           <div id="quest-text" style="color:var(--text-dim);">Cross the bridge &amp; vanquish the 4 Curse Bearers (0/4)</div>
+          <div id="quest-sub" class="quest-sub"></div>
         </div>
       </div>
 
@@ -259,6 +292,7 @@ export class GameHUD {
       <div id="boss-bar-wrap" class="boss-bar-wrap" style="display:none;">
         <div id="boss-name" class="boss-title"></div>
         <div id="boss-sub" class="boss-sub"></div>
+        <div id="boss-phase-pips" class="boss-phase-pips" aria-hidden="true"><span></span><span></span><span></span></div>
         <div class="bar-track" style="height:14px;">
           <div id="boss-hp-fill" class="bar-fill bar-hp" style="width:100%;"></div>
         </div>
@@ -289,6 +323,7 @@ export class GameHUD {
       <div class="hud-bottom-left">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <span id="me-name-lvl" class="serif" style="color:var(--gold-bright);font-size:0.9rem;"></span>
+          <span id="me-hp-num" class="hp-num"></span>
           <span id="me-xp" style="font-size:0.74rem;color:var(--text-dim);"></span>
         </div>
         <div class="bar-track">
@@ -311,10 +346,10 @@ export class GameHUD {
 
       <!-- Bottom Right: Abilities, Potions, Eternal Bond & Emotes -->
       <div class="hud-bottom-right">
-        <div class="ability-row">
-          <div id="slot-potion" class="slot-chip ready"><b>[R]</b> Potion<br/><span id="potion-count">4/4</span></div>
-          <div id="slot-special" class="slot-chip ready"><b>[Q]</b> Special<br/><span id="special-cd">Ready</span></div>
-          <div id="slot-bond" class="slot-chip" style="border-color:var(--bond-violet);"><b>[B]</b> Eternal Bond<br/><span id="bond-cd">Stand Near</span></div>
+        <div class="ability-row hud-interactive">
+          <button type="button" id="slot-potion" class="slot-chip ready" data-ability="use_potion" title="Use potion [R]"><b>[R]</b> Potion<br/><span id="potion-count">4/4</span></button>
+          <button type="button" id="slot-special" class="slot-chip ready" data-ability="special_ability" title="Special ability [Q]"><b>[Q]</b> Special<br/><span id="special-cd">Ready</span></button>
+          <button type="button" id="slot-bond" class="slot-chip" data-ability="eternal_bond" title="Eternal Bond [B]" style="border-color:var(--bond-violet);"><b>[B]</b> Eternal Bond<br/><span id="bond-cd">Stand Near</span></button>
         </div>
         <div style="font-size:0.72rem;color:var(--text-dim);background:var(--panel-bg);padding:4px 10px;border-radius:5px;border:1px solid rgba(255,255,255,0.1);">
           <b>[F]</b> Lock-On • <b>[C]</b> Switch Weapon • <b>[1-3]</b> Emotes • <b>[Tab]</b> Inventory
@@ -339,6 +374,74 @@ export class GameHUD {
       this.engine.setMenuState(true, this.isInventoryOpen);
       this.renderModals();
     });
+
+    const strip = this.hudRoot.querySelector<HTMLElement>('#compass-strip');
+    if (strip) {
+      const cardinals: Record<number, string> = {
+        0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW'
+      };
+      let html = '';
+      for (let deg = -180; deg <= 540; deg += 15) {
+        const norm = ((deg % 360) + 360) % 360;
+        const label = cardinals[norm] || '·';
+        html += `<span class="compass-tick ${cardinals[norm] ? 'cardinal' : ''}">${label}</span>`;
+      }
+      strip.innerHTML = html;
+    }
+
+    this.hudRoot.querySelector('#btn-open-inv')?.addEventListener('click', () => {
+      this.engine.onMenuToggle?.('inventory');
+    });
+    this.hudRoot.querySelector('#btn-open-pause')?.addEventListener('click', () => {
+      this.engine.onMenuToggle?.('pause');
+    });
+    this.hudRoot.querySelectorAll<HTMLElement>('[data-ability]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const action = el.dataset.ability as 'use_potion' | 'special_ability' | 'eternal_bond';
+        this.engine.triggerCombatAction(action);
+      });
+    });
+  }
+
+  private updateCompass(me: PlayerState, partner: PlayerState | undefined, snap: RoomSnapshot) {
+    const strip = this.hudRoot.querySelector<HTMLElement>('#compass-strip');
+    if (!strip) return;
+    const camYaw = this.engine.getCameraYaw();
+    const heading =
+      ((Math.atan2(Math.sin(camYaw), -Math.cos(camYaw)) * 180) / Math.PI + 360) % 360;
+    // Strip items are 44px per 15 degrees, generated from -180deg; the strip
+    // is anchored at left:50% so the current heading sits under the needle.
+    const pxPerDeg = 44 / 15;
+    strip.style.transform = `translateX(${(-(heading + 180) * pxPerDeg - 22).toFixed(1)}px)`;
+
+    const place = (id: string, tx: number | null, tz: number | null) => {
+      const el = this.hudRoot.querySelector<HTMLElement>(id);
+      if (!el) return;
+      if (tx === null || tz === null) {
+        el.style.display = 'none';
+        return;
+      }
+      const bearing = (Math.atan2(tx - me.pos.x, -(tz - me.pos.z)) * 180) / Math.PI;
+      let offset = bearing - heading;
+      while (offset > 180) offset -= 360;
+      while (offset < -180) offset += 360;
+      const clamped = Math.max(-62, Math.min(62, offset));
+      el.style.display = 'flex';
+      el.style.left = `calc(50% + ${(clamped * pxPerDeg).toFixed(1)}px)`;
+      el.classList.toggle('edge', Math.abs(offset) > 62);
+    };
+
+    place('#compass-partner', partner ? partner.pos.x : null, partner ? partner.pos.z : null);
+    const nextBoss = snap.bosses.find((b) => !b.defeated);
+    place('#compass-boss', nextBoss ? nextBoss.pos.x : null, nextBoss ? nextBoss.pos.z : null);
+    const unlit = snap.shrines
+      .filter((sh) => !sh.lit)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.pos.x - me.pos.x, a.pos.z - me.pos.z) -
+          Math.hypot(b.pos.x - me.pos.x, b.pos.z - me.pos.z)
+      )[0];
+    place('#compass-shrine', unlit ? unlit.pos.x : null, unlit ? unlit.pos.z : null);
   }
 
   private handleEvent(ev: WorldEventPacket) {
@@ -401,13 +504,22 @@ export class GameHUD {
       if (wp) wp.textContent = `${phaseLabel} • ${weatherLabel}`;
     }
     const defeatedCount = snap.bosses.filter((b) => b.defeated).length;
+    const nextBoss = snap.bosses.find((b) => !b.defeated);
     const qt = this.hudRoot.querySelector('#quest-text');
     if (qt) {
-      const nextBoss = snap.bosses.find((b) => !b.defeated);
       qt.textContent = nextBoss
         ? `Defeat ${nextBoss.name} (${defeatedCount}/${snap.bosses.length} Curse Bearers)`
         : 'All 4 Curse Bearers Vanquished — Peace Restored!';
     }
+    const qSub = this.hudRoot.querySelector('#quest-sub');
+    if (qSub && me) {
+      const lit = snap.shrines.filter((sh) => sh.lit).length;
+      const dist = nextBoss
+        ? `${Math.round(Math.hypot(nextBoss.pos.x - me.pos.x, nextBoss.pos.z - me.pos.z))}m to ${nextBoss.name} · `
+        : '';
+      qSub.textContent = `${dist}Shrines kindled ${lit}/${snap.shrines.length}`;
+    }
+    if (me) this.updateCompass(me, partner, snap);
 
     if (me) {
       const reg = getRegionAt(me.pos.x, me.pos.z);
@@ -425,6 +537,12 @@ export class GameHUD {
       this.setBar('#me-hp-fill', (me.hp / me.maxHp) * 100);
       this.setBar('#me-stam-fill', (me.stamina / me.maxStamina) * 100);
       this.setBar('#me-mana-fill', (me.mana / me.maxMana) * 100);
+      const hpNum = this.hudRoot.querySelector('#me-hp-num');
+      if (hpNum) hpNum.textContent = `${Math.ceil(me.hp)} / ${me.maxHp}`;
+      const hpRatio = me.hp / me.maxHp;
+      this.hudRoot.classList.toggle('low-hp', hpRatio < 0.3 && !me.downed && !me.dead);
+      const stamFill = this.hudRoot.querySelector('#me-stam-fill');
+      stamFill?.classList.toggle('bar-low', me.stamina / me.maxStamina < 0.22);
 
       const shieldTrack = this.hudRoot.querySelector<HTMLElement>('#me-shield-track');
       if (shieldTrack) {
@@ -435,7 +553,12 @@ export class GameHUD {
       const wep = WEAPONS[me.equippedWeapon];
       const upg = me.weaponUpgrades[me.equippedWeapon] || 0;
       const wepEl = this.hudRoot.querySelector('#me-weapon-label');
-      if (wepEl) wepEl.textContent = `${wep.name}${upg > 0 ? ` +${upg}` : ''}`;
+      if (wepEl) {
+        const shieldName = me.equippedShield && me.equippedShield !== 'none'
+          ? ` · ${SHIELDS[me.equippedShield].name}`
+          : '';
+        wepEl.textContent = `${wep.name}${upg > 0 ? ` +${upg}` : ''}${shieldName}`;
+      }
 
       const shardEl = this.hudRoot.querySelector('#me-shards-label');
       if (shardEl) shardEl.textContent = `Shards: ${me.emberShards}`;
@@ -477,8 +600,9 @@ export class GameHUD {
     // Party Co-op Status & Distance
     const partyBody = this.hudRoot.querySelector<HTMLElement>('#party-body');
     if (partyBody) {
+      let partyHtml: string;
       if (!partner) {
-        partyBody.innerHTML = `<div style="color:var(--text-dim);line-height:1.4;">Share your invite link so your partner can enter this world with you.</div>`;
+        partyHtml = `<div style="color:var(--text-dim);line-height:1.4;">Share your invite link so your partner can enter this world with you.</div>`;
       } else {
         const dist = me ? Math.round(Math.hypot(partner.pos.x - me.pos.x, partner.pos.z - me.pos.z)) : 0;
         const hpPct = Math.max(0, Math.round((partner.hp / partner.maxHp) * 100));
@@ -487,19 +611,29 @@ export class GameHUD {
           : partner.downed
           ? `<span style="color:#fbbf24;font-weight:700;">DOWNED! Revive (${Math.ceil(partner.bleedoutTimer)}s)</span>`
           : `${dist}m away`;
-        partyBody.innerHTML = `
+        const stamPct = Math.max(0, Math.round((partner.stamina / partner.maxStamina) * 100));
+        const manaPct = Math.max(0, Math.round((partner.mana / partner.maxMana) * 100));
+        partyHtml = `
           <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
             <strong style="color:#f5d0fe;">${this.escape(partner.appearance.name)}</strong>
             <span style="font-size:0.75rem;color:var(--text-dim);">Lv.${partner.level} ${CLASSES[partner.appearance.classId].name}</span>
           </div>
-          <div class="bar-track" style="height:8px;margin-bottom:5px;">
+          <div class="bar-track" style="height:8px;margin-bottom:3px;">
             <div class="bar-fill bar-hp" style="width:${hpPct}%;"></div>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:0.75rem;">
+          <div class="party-mini-bars">
+            <div class="bar-track"><div class="bar-fill bar-stam" style="width:${stamPct}%;"></div></div>
+            <div class="bar-track"><div class="bar-fill bar-mana" style="width:${manaPct}%;"></div></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:0.75rem;margin-top:4px;">
             <span>${statusText}</span>
             <span>${partner.hp}/${partner.maxHp} HP</span>
           </div>
         `;
+      }
+      if (partyHtml !== this.lastPartyHtml) {
+        this.lastPartyHtml = partyHtml;
+        partyBody.innerHTML = partyHtml;
       }
     }
 
@@ -513,6 +647,8 @@ export class GameHUD {
         const bSub = this.hudRoot.querySelector('#boss-sub');
         if (bName) bName.textContent = `${activeBoss.name} (Phase ${activeBoss.phase})`;
         if (bSub) bSub.textContent = activeBoss.title;
+        const pips = this.hudRoot.querySelectorAll('#boss-phase-pips span');
+        pips.forEach((pip, i) => pip.classList.toggle('filled', i < activeBoss.phase));
         this.setBar('#boss-hp-fill', (activeBoss.hp / activeBoss.maxHp) * 100);
         this.setBar('#boss-stagger-fill', (activeBoss.stagger / activeBoss.maxStagger) * 100);
       } else {
@@ -534,8 +670,8 @@ export class GameHUD {
     // Overhead player nameplates
     const labelsLayer = this.hudRoot.querySelector<HTMLElement>('#world-labels-layer');
     if (labelsLayer) {
-      labelsLayer.innerHTML = labels
-        .filter((l) => l.visible)
+      const labelsHtml = labels
+        .filter((l) => l.visible && (!l.isMe || l.downed))
         .map(
           (l) => `
           <div class="world-label" style="left:${l.x.toFixed(1)}px;top:${l.y.toFixed(1)}px;">
@@ -549,11 +685,17 @@ export class GameHUD {
         `
         )
         .join('');
+      if (labelsHtml !== this.lastLabelsHtml) {
+        this.lastLabelsHtml = labelsHtml;
+        labelsLayer.innerHTML = labelsHtml;
+      }
     }
 
-    // Floating Damage Numbers
+    // Floating Damage Numbers (respect the player's setting)
     const dmgLayer = this.hudRoot.querySelector<HTMLElement>('#floating-dmg-layer');
-    if (dmgLayer) {
+    if (dmgLayer && !this.settings.showDamageNumbers) {
+      if (dmgLayer.innerHTML) dmgLayer.innerHTML = '';
+    } else if (dmgLayer) {
       dmgLayer.innerHTML = floats
         .map(
           (f) => `
@@ -665,78 +807,47 @@ export class GameHUD {
     }
 
     if (this.isPaused) {
-      const settings = loadUserSettings();
-      const caps = detectDeviceCapabilities();
-      const qualities: Array<{ id: GraphicsQualityMode; label: string }> = [
-        { id: 'auto', label: `Auto (${caps.isMobile ? 'Mobile' : '1080p'})` },
-        { id: 'ultra', label: 'Ultra 1080p' },
-        { id: 'high', label: 'High 1080p' },
-        { id: 'medium', label: 'Medium 900p' },
-        { id: 'low', label: 'Low 720p' }
-      ];
+      this.settings = loadEoSettings();
       layer.innerHTML = `
         <div class="modal-backdrop">
-          <div class="modal-window" style="width:min(540px,94vw);text-align:center;">
-            <h2 class="serif" style="margin:0;color:var(--gold-bright);letter-spacing:0.12em;">ETERNAL OATH — PAUSED</h2>
-            <div style="font-size:0.84rem;color:var(--text-dim);">
-              Realm Code: <strong style="color:#fff">${this.roomCode}</strong>
+          <div class="modal-window pause-window">
+            <h2 class="serif pause-title">ETERNAL OATH — PAUSED</h2>
+            <div class="pause-realm">
+              Realm Code: <strong>${this.roomCode}</strong>
             </div>
 
-            <div class="class-box" style="text-align:left;display:flex;flex-direction:column;gap:8px;">
-              <div style="font-size:0.78rem;color:var(--gold-bright);text-transform:uppercase;letter-spacing:0.08em;">Graphics &amp; Resolution</div>
-              <div class="btn-row" style="flex-wrap:wrap;">
-                ${qualities
-                  .map(
-                    (q) =>
-                      `<button class="choice-btn ${settings.quality === q.id ? 'active' : ''}" data-set-quality="${q.id}" style="font-size:0.74rem;padding:6px 10px;">${q.label}</button>`
-                  )
-                  .join('')}
-              </div>
+            ${settingsPanelHTML(this.settings)}
 
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-                <span style="font-size:0.78rem;color:var(--text-dim);">Mouse Sensitivity: <b id="sens-val" style="color:#fff">${settings.mouseSensitivity.toFixed(1)}x</b></span>
-                <input id="pause-sens" type="range" min="0.4" max="2.2" step="0.1" value="${settings.mouseSensitivity}" style="width:55%;" />
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Mobile Touch HUD</div>
+                <div class="setting-hint">Auto follows your device.</div>
               </div>
-
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-size:0.78rem;color:var(--text-dim);">Mobile Touch HUD:</span>
-                <div class="btn-row">
-                  <button class="choice-btn ${this.forceMobileMode === 'auto' ? 'active' : ''}" data-mobile-mode="auto" style="font-size:0.72rem;padding:4px 8px;">Auto</button>
-                  <button class="choice-btn ${this.forceMobileMode === 'on' ? 'active' : ''}" data-mobile-mode="on" style="font-size:0.72rem;padding:4px 8px;">Always On</button>
-                  <button class="choice-btn ${this.forceMobileMode === 'off' ? 'active' : ''}" data-mobile-mode="off" style="font-size:0.72rem;padding:4px 8px;">Off</button>
-                </div>
+              <div class="btn-row setting-inline-btns">
+                <button class="choice-btn ${this.forceMobileMode === 'auto' ? 'active' : ''}" data-mobile-mode="auto">Auto</button>
+                <button class="choice-btn ${this.forceMobileMode === 'on' ? 'active' : ''}" data-mobile-mode="on">Always On</button>
+                <button class="choice-btn ${this.forceMobileMode === 'off' ? 'active' : ''}" data-mobile-mode="off">Off</button>
               </div>
             </div>
 
             <button id="pause-resume" class="primary-btn">Resume Adventure</button>
-            <div class="btn-row">
-              <button id="pause-copy" class="secondary-btn" style="flex:1;">Copy Co-Op Invite Link</button>
-              <button id="pause-mute" class="secondary-btn" style="flex:1;">${soundEngine.muted ? 'Unmute Audio' : 'Mute Audio'}</button>
-            </div>
-            <button id="pause-leave" class="secondary-btn" style="border-color:#ef4444;color:#fca5a5;">Return to Character Screen</button>
+            <button id="pause-copy" class="secondary-btn">Copy Co-Op Invite Link</button>
+            <button id="pause-leave" class="secondary-btn danger-btn">Return to Main Menu</button>
           </div>
         </div>
       `;
 
-      layer.querySelectorAll<HTMLElement>('[data-set-quality]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const mode = btn.dataset.setQuality as GraphicsQualityMode;
-          const cur = loadUserSettings();
-          cur.quality = mode;
-          saveUserSettings(cur);
-          this.engine.applyGraphicsProfile(mode, cur.mouseSensitivity);
-          this.renderModals();
-        });
-      });
-
-      layer.querySelector<HTMLInputElement>('#pause-sens')?.addEventListener('input', (e) => {
-        const val = parseFloat((e.target as HTMLInputElement).value);
-        const cur = loadUserSettings();
-        cur.mouseSensitivity = val;
-        saveUserSettings(cur);
-        this.engine.applyGraphicsProfile(cur.quality, val);
-        const lbl = layer.querySelector('#sens-val');
-        if (lbl) lbl.textContent = `${val.toFixed(1)}x`;
+      // Same eo-settings record as the main menu; graphics + sensitivity
+      // apply to the live engine immediately.
+      let appliedQuality = this.settings.quality;
+      let appliedSensitivity = this.settings.mouseSensitivity;
+      bindSettingsPanel(layer, (next) => {
+        this.settings = next;
+        if (next.quality !== appliedQuality || next.mouseSensitivity !== appliedSensitivity) {
+          appliedQuality = next.quality;
+          appliedSensitivity = next.mouseSensitivity;
+          this.engine.applyGraphicsProfile(next.quality, next.mouseSensitivity);
+        }
       });
 
       layer.querySelectorAll<HTMLElement>('[data-mobile-mode]').forEach((btn) => {
@@ -762,10 +873,6 @@ export class GameHUD {
         this.isInviteOpen = true;
         this.renderModals();
       });
-      layer.querySelector('#pause-mute')?.addEventListener('click', () => {
-        soundEngine.setMuted(!soundEngine.muted);
-        this.renderModals();
-      });
       layer.querySelector('#pause-leave')?.addEventListener('click', () => {
         this.onLeaveGame();
       });
@@ -784,6 +891,19 @@ export class GameHUD {
                 </div>
               </div>
               <button id="inv-close" class="secondary-btn">Close [Tab]</button>
+            </div>
+
+            <div class="loadout-strip">
+              <span><b>Weapon</b> ${WEAPONS[me.equippedWeapon].name}${(me.weaponUpgrades[me.equippedWeapon] || 0) > 0 ? ` +${me.weaponUpgrades[me.equippedWeapon]}` : ''}</span>
+              <span><b>Shield</b> ${SHIELDS[me.equippedShield || 'none'].name}</span>
+              <span><b>Armour</b> ${ARMORS[me.equippedArmor].name}</span>
+              <span><b>Helm</b> ${HELMETS[me.equippedHelmet || 'none'].name}</span>
+              <span class="loadout-def"><b>Total DEF</b> ${
+                ARMORS[me.equippedArmor].defense +
+                HELMETS[me.equippedHelmet || 'none'].defense +
+                GLOVES[me.equippedGloves || 'leather_gloves'].defense +
+                BOOTS[me.equippedBoots || 'traveler_boots'].defense
+              }</span>
             </div>
 
             <div class="btn-row" style="flex-wrap:wrap;">
@@ -1080,6 +1200,17 @@ export class GameHUD {
           .join('')}
       </div>
     `;
+  }
+
+  public dispose() {
+    window.removeEventListener(EO_SETTINGS_EVENT, this.onSettingsChanged);
+    window.removeEventListener('resize', this.onWindowResize);
+    if (this.netPollTimer) clearInterval(this.netPollTimer);
+    if (this.bannerTimeout) clearTimeout(this.bannerTimeout);
+    this.socket.off('server_error');
+    this.socket.off('chat_message');
+    this.mobileUI?.dispose();
+    this.hudRoot.classList.remove('low-hp');
   }
 
   private setBar(selector: string, pct: number) {

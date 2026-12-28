@@ -114,7 +114,7 @@ export interface Vec3 {
 export interface CharacterAppearance {
   gender: Gender;
   name: string;
-  hairStyle: number; // 0..4
+  hairStyle: number; // 0..11
   hairColor: string;
   skinTone: string;
   facePreset: number; // 0..3
@@ -122,6 +122,12 @@ export interface CharacterAppearance {
   eyeColor?: string;
   facialHair?: number; // 0..3
   bodyBuild?: BodyBuild;
+  /** Optional cloak tint, '#rrggbb' hex. Sanitized server-side. */
+  cloakColor?: string;
+  /** Optional outfit tint, '#rrggbb' hex. Sanitized server-side. */
+  outfitColor?: string;
+  /** Optional accessory preset index, 0..7 (0 = none). Sanitized server-side. */
+  accessory?: number;
   armorPreset: ArmorId;
   classId: ClassId;
   startingWeapon?: WeaponId;
@@ -218,6 +224,8 @@ export interface EnemyState {
   targetPlayerId: string | null;
   attackKind: 'melee' | 'lunge' | 'ranged';
   attackVariant: number;
+  /** 0..1 windup progress while state==='windup' (1 = strike lands); 0 otherwise. For telegraph VFX. */
+  telegraph?: number;
   invisibleTimer: number;
   blocking: boolean;
   respawnTimer: number;
@@ -251,6 +259,8 @@ export interface BossState {
   state: BossAIState;
   stateTimer: number;
   currentAttack: string;
+  /** 0..1 windup progress while state==='windup' (1 = strike lands); 0 otherwise. For telegraph VFX. */
+  telegraph?: number;
   targetPlayerId: string | null;
   introShown: boolean;
   defeated: boolean;

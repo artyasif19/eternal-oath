@@ -3,6 +3,19 @@ import { BOSS_DEFS, ENEMY_DEFS } from '../../../shared/gameData';
 import { BossId, BossState, EnemyState, EnemyType } from '../../../shared/types';
 import { assetManager, ModelKey } from './assetLoader';
 
+/**
+ * Enemy / boss presentation. Server owns AI, damage and phases; this
+ * module only makes state readable: wind-up telegraphs (ground ring +
+ * emissive pulse + anticipation crouch), hit flash / stagger lean,
+ * speed-matched locomotion, and boss phase escalation (aura, eye glow,
+ * scale, halo) driven by the snapshot's phase/HP.
+ *
+ * Note: animate* no longer snaps root.position to the snapshot — the
+ * engine interpolates root toward the authoritative target each frame,
+ * and snapping here defeated that smoothing. Only hover height and yaw
+ * (smoothed) are applied here.
+ */
+
 type CreatureAnimKey = 'idle' | 'walk' | 'chase' | 'windup' | 'attack' | 'staggered' | 'retreat' | 'dead';
 
 export interface CreatureVisual {
@@ -16,6 +29,27 @@ export interface CreatureVisual {
   halo?: THREE.Object3D;
   hpFill?: THREE.Mesh;
   hpBarGrp?: THREE.Group;
+  // --- additive presentation state ---
+  /** Ground telegraph ring shown during wind-up. */
+  telegraphRing?: THREE.Mesh;
+  /** Boss phase aura shell (phase 2+). */
+  phaseAura?: THREE.Mesh;
+  bossId?: BossId;
+  accentColor?: string;
+  height?: number;
+  baseModelScale?: THREE.Vector3;
+  glowMats?: THREE.MeshStandardMaterial[];
+  bodyMats?: THREE.MeshStandardMaterial[];
+  hitFlash?: number;
+  lastHp?: number;
+  prevPos?: THREE.Vector3;
+  measuredSpeed?: number;
+  deathShownAt?: number;
+}
+
+interface TintResult {
+  glowMats: THREE.MeshStandardMaterial[];
+  bodyMats: THREE.MeshStandardMaterial[];
 }
 
 function tintModel(
@@ -23,11 +57,14 @@ function tintModel(
   primaryHex: string,
   emissiveHex: string,
   emissiveStrength = 0.5,
-  opacity = 1.0
-) {
+  opacity = 1.0,
+  surface: { roughness?: number; metalness?: number } = {}
+): TintResult {
   const prim = new THREE.Color(primaryHex);
   const em = new THREE.Color(emissiveHex);
   const cloned = new Map<THREE.Material, THREE.Material>();
+  const glowMats: THREE.MeshStandardMaterial[] = [];
+  const bodyMats: THREE.MeshStandardMaterial[] = [];
 
   model.traverse((obj) => {
     const m = obj as THREE.Mesh;
@@ -36,15 +73,26 @@ function tintModel(
       if (cloned.has(orig)) return cloned.get(orig)!;
       const mat = orig.clone() as THREE.MeshStandardMaterial;
       const n = (mat.name || '').toLowerCase();
-      if (n.includes('eye') || n.includes('glow') || n.includes('gold') || n.includes('material.001')) {
+      const meshName = (m.name || '').toLowerCase();
+      const isGlow =
+        n.includes('eye') || n.includes('glow') || n.includes('gold') ||
+        n === 'material.001' || meshName.includes('eyes');
+      if (isGlow) {
         mat.color.copy(em);
         mat.emissive.copy(em);
         mat.emissiveIntensity = emissiveStrength * 2.3;
+        glowMats.push(mat);
       } else {
         mat.color.lerp(prim, 0.72);
         mat.emissive.copy(em);
         mat.emissiveIntensity = emissiveStrength * (opacity < 1 ? 0.65 : 0.14);
+        if (surface.roughness !== undefined) mat.roughness = surface.roughness;
+        if (surface.metalness !== undefined) mat.metalness = surface.metalness;
+        bodyMats.push(mat);
       }
+      // Remember rest emissive so flashes/pulses can return to it.
+      mat.userData.baseEmissiveIntensity = mat.emissiveIntensity;
+      mat.userData.baseEmissive = mat.emissive.getHex();
       if (opacity < 1.0) {
         mat.transparent = true;
         mat.opacity = opacity;
@@ -55,6 +103,7 @@ function tintModel(
     };
     m.material = Array.isArray(m.material) ? m.material.map(convert) : convert(m.material);
   });
+  return { glowMats, bodyMats };
 }
 
 function findClip(clips: THREE.AnimationClip[], candidates: string[]): THREE.AnimationClip | undefined {
@@ -73,11 +122,13 @@ function attachHandWeapon(modelRoot: THREE.Object3D, wepKey: ModelKey, meters: n
   const hand =
     boneSide === 'R'
       ? modelRoot.getObjectByName('HandR') ||
+        modelRoot.getObjectByName('Hand.R') ||
         modelRoot.getObjectByName('MiddleHandR') ||
         modelRoot.getObjectByName('PalmR') ||
         modelRoot.getObjectByName('handslotr') ||
         modelRoot.getObjectByName('handr')
       : modelRoot.getObjectByName('HandL') ||
+        modelRoot.getObjectByName('Hand.L') ||
         modelRoot.getObjectByName('MiddleHandL') ||
         modelRoot.getObjectByName('PalmL') ||
         modelRoot.getObjectByName('handslotl') ||
@@ -124,6 +175,28 @@ function buildCreatureActions(
   return actions;
 }
 
+const GEO_RING = new THREE.RingGeometry(0.82, 1, 36);
+const GEO_SPHERE = new THREE.SphereGeometry(0.5, 14, 10);
+const GEO_CONE = new THREE.ConeGeometry(0.5, 1, 10);
+
+function makeGroundRing(color: string, radius: number, opacity: number): THREE.Mesh {
+  const ring = new THREE.Mesh(
+    GEO_RING,
+    new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    })
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.07;
+  ring.scale.setScalar(radius);
+  ring.visible = false;
+  return ring;
+}
+
 export function createEnemyVisual(type: EnemyType): CreatureVisual {
   const def = ENEMY_DEFS[type];
   const root = new THREE.Group();
@@ -131,6 +204,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   let modelKey: ModelKey = 'enemy_skel_war';
   let height = 1.95;
   let opacity = 1.0;
+  let surface: { roughness?: number; metalness?: number } = {};
   let animMap: Record<CreatureAnimKey, string[]> = {
     idle: ['Idle'],
     walk: ['Walking_A', 'Walking'],
@@ -145,6 +219,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   if (type === 'shadow_wolf') {
     modelKey = 'enemy_wolf';
     height = 1.15;
+    surface = { roughness: 0.95, metalness: 0 };
     animMap = {
       idle: ['Idle', 'Idle_2'],
       walk: ['Walk'],
@@ -158,6 +233,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'giant_spider') {
     modelKey = 'enemy_spider';
     height = 1.38;
+    surface = { roughness: 0.28, metalness: 0.15 }; // glossy chitin
     animMap = {
       idle: ['Spider_Idle'],
       walk: ['Spider_Walk'],
@@ -171,6 +247,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'forest_monster') {
     modelKey = 'enemy_stag';
     height = 2.55;
+    surface = { roughness: 0.9, metalness: 0 };
     animMap = {
       idle: ['Idle', 'Idle_2'],
       walk: ['Walk'],
@@ -184,6 +261,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'cursed_knight') {
     modelKey = 'char_q_knight';
     height = 2.38;
+    surface = { roughness: 0.34, metalness: 0.85 }; // blackened plate
     animMap = {
       idle: ['Idle_swordRight', 'Idle'],
       walk: ['Walking'],
@@ -197,6 +275,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'orc') {
     modelKey = 'char_kk_barbarian';
     height = 2.32;
+    surface = { roughness: 0.8, metalness: 0.1 };
     animMap = {
       idle: ['Idle'],
       walk: ['Walking_A'],
@@ -210,6 +289,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'troll') {
     modelKey = 'char_kk_barbarian';
     height = 3.25;
+    surface = { roughness: 0.95, metalness: 0 };
     animMap = {
       idle: ['Idle'],
       walk: ['Walking_C', 'Walking_A'],
@@ -237,7 +317,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'ghost') {
     modelKey = 'enemy_skel_min';
     height = 1.98;
-    opacity = 0.45;
+    opacity = 0.42;
     animMap = {
       idle: ['Idle'],
       walk: ['Walking_A'],
@@ -251,42 +331,107 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   } else if (type === 'corrupted_soldier') {
     modelKey = 'enemy_skel_min';
     height = 1.88;
+    surface = { roughness: 0.7, metalness: 0.3 };
   } else {
     modelKey = 'enemy_skel_war';
     height = 1.98;
+    surface = { roughness: 0.55, metalness: 0.45 };
   }
 
   const modelRoot = assetManager.spawnClone(modelKey, height);
+  // Distinct silhouettes from shared GLBs via proportion changes.
   if (type === 'troll') {
-    modelRoot.scale.x *= 1.25;
-    modelRoot.scale.z *= 1.22;
+    modelRoot.scale.x *= 1.28;
+    modelRoot.scale.z *= 1.24;
   } else if (type === 'orc') {
-    modelRoot.scale.x *= 1.12;
+    modelRoot.scale.x *= 1.14;
+    modelRoot.scale.y *= 0.96;
+  } else if (type === 'shadow_wolf') {
+    modelRoot.scale.x *= 0.88;
+    modelRoot.scale.z *= 1.12;
+  } else if (type === 'giant_spider') {
+    modelRoot.scale.x *= 1.18;
+    modelRoot.scale.y *= 0.88;
+  } else if (type === 'forest_monster') {
+    modelRoot.scale.x *= 1.08;
+    modelRoot.scale.z *= 1.06;
+  } else if (type === 'cursed_knight') {
+    modelRoot.scale.x *= 1.1;
+  } else if (type === 'soul_wraith') {
+    modelRoot.scale.x *= 0.92;
+  } else if (type === 'corrupted_soldier') {
+    modelRoot.scale.y *= 0.97;
+    // The minion's cloak belongs to the ghost; soldiers read as troops.
+    const cloak = modelRoot.getObjectByName('Skeleton_Minion_Cloak');
+    if (cloak) cloak.visible = false;
   }
-  tintModel(
+
+  const tint = tintModel(
     modelRoot,
     def.color,
     def.accentColor,
     type === 'soul_wraith' || type === 'ghost' || type === 'cursed_knight' || type === 'shadow_wolf' ? 1.15 : 0.5,
-    opacity
+    opacity,
+    surface
   );
   root.add(modelRoot);
 
-  // Spectral glowing core on Soul Wraith
+  // Elite / spectral ground aura (always-on identity ring).
   let auraRing: THREE.Mesh | undefined;
-  if (type === 'soul_wraith' || type === 'ghost') {
-    auraRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.6, 0.88, 20),
-      new THREE.MeshBasicMaterial({
-        color: def.accentColor,
-        transparent: true,
-        opacity: 0.45,
-        side: THREE.DoubleSide
-      })
-    );
-    auraRing.rotation.x = -Math.PI / 2;
-    auraRing.position.y = 0.1;
+  if (type === 'soul_wraith' || type === 'ghost' || type === 'cursed_knight' || type === 'troll') {
+    auraRing = makeGroundRing(def.accentColor, type === 'troll' ? 1.5 : 0.95, 0.32);
+    auraRing.visible = true;
     root.add(auraRing);
+  }
+
+  // Wind-up telegraph ring for every enemy: readable attack timing.
+  const telegraphRing = makeGroundRing(
+    def.attackKind === 'ranged' ? '#facc15' : '#ef4444',
+    Math.max(0.85, def.attackRange * 0.55),
+    0
+  );
+  root.add(telegraphRing);
+
+  // Silhouette attachments (root-anchored; small enough that the lack of
+  // bone tracking is not noticeable, and they sell each type at range).
+  const accentMat = new THREE.MeshStandardMaterial({
+    color: def.accentColor,
+    emissive: def.accentColor,
+    emissiveIntensity: 0.9,
+    roughness: 0.4
+  });
+  if (type === 'giant_spider') {
+    for (const sx of [-1, 1]) {
+      const sac = new THREE.Mesh(GEO_SPHERE, accentMat);
+      sac.scale.set(0.34, 0.3, 0.4);
+      sac.position.set(sx * 0.3, height * 0.72, -0.42);
+      root.add(sac);
+    }
+  } else if (type === 'shadow_wolf') {
+    const mane = new THREE.Mesh(GEO_CONE, new THREE.MeshStandardMaterial({
+      color: def.color, roughness: 0.95
+    }));
+    mane.scale.set(0.5, 1.15, 0.24);
+    mane.rotation.x = Math.PI / 2.3;
+    mane.position.set(0, height * 0.86, -0.12);
+    root.add(mane);
+  } else if (type === 'troll') {
+    const rockMat = new THREE.MeshStandardMaterial({ color: '#565b50', roughness: 1 });
+    for (const sx of [-1, 1]) {
+      const rock = new THREE.Mesh(GEO_SPHERE, rockMat);
+      rock.scale.set(0.85, 0.7, 0.85);
+      rock.position.set(sx * 0.82, height * 0.82, -0.05);
+      rock.castShadow = true;
+      root.add(rock);
+    }
+  } else if (type === 'forest_monster') {
+    for (let i = 0; i < 5; i++) {
+      const thorn = new THREE.Mesh(GEO_CONE, accentMat);
+      thorn.scale.set(0.14, 0.55, 0.14);
+      thorn.position.set(0, height * 0.88, 0.55 - i * 0.34);
+      thorn.rotation.x = -0.35;
+      root.add(thorn);
+    }
   }
 
   if (type === 'cursed_knight') {
@@ -296,10 +441,14 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
     attachHandWeapon(modelRoot, 'wep_shield_iron', 0.85, 'L');
   } else if (type === 'troll') {
     attachHandWeapon(modelRoot, 'wep_club', 2.25, 'R');
-  } else if (type === 'skeleton_warrior' || type === 'corrupted_soldier') {
+  } else if (type === 'skeleton_warrior') {
     attachHandWeapon(modelRoot, 'wep_sword', 1.05);
+    attachHandWeapon(modelRoot, 'wep_shield_wood', 0.68, 'L');
+  } else if (type === 'corrupted_soldier') {
+    attachHandWeapon(modelRoot, 'wep_sword', 1.0);
+    attachHandWeapon(modelRoot, 'wep_shield', 0.66, 'L');
   } else if (type === 'soul_wraith') {
-    attachHandWeapon(modelRoot, 'wep_halberd', 1.75);
+    attachHandWeapon(modelRoot, 'wep_staff_gem', 1.7);
   }
 
   const asset = assetManager.getAsset(modelKey);
@@ -310,7 +459,7 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   hpBarGrp.position.y = height + 0.45;
   const bg = new THREE.Mesh(
     new THREE.PlaneGeometry(1.15, 0.13),
-    new THREE.MeshBasicMaterial({ color: 0x0b0b10, side: THREE.DoubleSide })
+    new THREE.MeshBasicMaterial({ color: 0x0b0b10, transparent: true, opacity: 0.78, side: THREE.DoubleSide })
   );
   const hpFill = new THREE.Mesh(
     new THREE.PlaneGeometry(1.08, 0.08),
@@ -320,7 +469,25 @@ export function createEnemyVisual(type: EnemyType): CreatureVisual {
   hpBarGrp.add(bg, hpFill);
   root.add(hpBarGrp);
 
-  return { root, modelRoot, mixer, actions, currentAnim: 'idle', enemyType: type, auraRing, hpFill, hpBarGrp };
+  return {
+    root,
+    modelRoot,
+    mixer,
+    actions,
+    currentAnim: 'idle',
+    enemyType: type,
+    auraRing,
+    telegraphRing,
+    hpFill,
+    hpBarGrp,
+    accentColor: def.accentColor,
+    height,
+    baseModelScale: modelRoot.scale.clone(),
+    glowMats: tint.glowMats,
+    bodyMats: tint.bodyMats,
+    hitFlash: 0,
+    measuredSpeed: 0
+  };
 }
 
 export function createBossVisual(id: BossId): CreatureVisual {
@@ -331,12 +498,14 @@ export function createBossVisual(id: BossId): CreatureVisual {
   let height = 4.0;
   let mixer: THREE.AnimationMixer;
   let actions: Partial<Record<CreatureAnimKey, THREE.AnimationAction>>;
+  let tint: TintResult;
 
   if (id === 'hollow_beast') {
     modelKey = 'enemy_stag';
     height = 4.3;
     const modelRoot = assetManager.spawnClone(modelKey, height);
-    tintModel(modelRoot, def.primaryColor, def.accentColor, 1.15);
+    modelRoot.scale.x *= 1.12;
+    tint = tintModel(modelRoot, def.primaryColor, def.accentColor, 1.15, 1, { roughness: 0.9 });
     root.add(modelRoot);
     mixer = new THREE.AnimationMixer(modelRoot);
     actions = buildCreatureActions(mixer, assetManager.getAsset(modelKey)?.animations || [], {
@@ -349,7 +518,7 @@ export function createBossVisual(id: BossId): CreatureVisual {
       retreat: ['Walk'],
       dead: ['Death']
     });
-    return finishBossVisual(root, modelRoot, mixer, actions, def.accentColor, height);
+    return finishBossVisual(root, modelRoot, mixer, actions, def.accentColor, height, id, tint);
   }
 
   if (id === 'ashen_warden') {
@@ -364,7 +533,18 @@ export function createBossVisual(id: BossId): CreatureVisual {
   }
 
   const modelRoot = assetManager.spawnClone(modelKey, height);
-  tintModel(modelRoot, def.primaryColor, def.accentColor, 1.15);
+  if (id === 'fallen_king') {
+    modelRoot.scale.x *= 1.14;
+    modelRoot.scale.z *= 1.1;
+  } else if (id === 'ashen_warden') {
+    modelRoot.scale.x *= 1.1;
+  } else if (id === 'queen_of_shadows') {
+    modelRoot.scale.x *= 0.94;
+  }
+  tint = tintModel(modelRoot, def.primaryColor, def.accentColor, 1.15, 1, {
+    roughness: id === 'queen_of_shadows' ? 0.6 : 0.38,
+    metalness: id === 'queen_of_shadows' ? 0.2 : 0.7
+  });
   root.add(modelRoot);
 
   if (id === 'ashen_warden') {
@@ -372,7 +552,7 @@ export function createBossVisual(id: BossId): CreatureVisual {
   } else if (id === 'fallen_king') {
     attachHandWeapon(modelRoot, 'wep_axe_double', 3.6);
   } else {
-    attachHandWeapon(modelRoot, 'wep_halberd', 3.1);
+    attachHandWeapon(modelRoot, 'wep_staff_sun', 3.1);
   }
 
   mixer = new THREE.AnimationMixer(modelRoot);
@@ -402,7 +582,7 @@ export function createBossVisual(id: BossId): CreatureVisual {
   }
   actions.idle?.play();
 
-  return finishBossVisual(root, modelRoot, mixer, actions, def.accentColor, height);
+  return finishBossVisual(root, modelRoot, mixer, actions, def.accentColor, height, id, tint);
 }
 
 function finishBossVisual(
@@ -411,7 +591,9 @@ function finishBossVisual(
   mixer: THREE.AnimationMixer,
   actions: Partial<Record<CreatureAnimKey, THREE.AnimationAction>>,
   accentColor: string,
-  height: number
+  height: number,
+  bossId: BossId,
+  tint: TintResult
 ): CreatureVisual {
   const halo = new THREE.Group();
   halo.position.y = height + 0.45;
@@ -420,38 +602,178 @@ function finishBossVisual(
   halo.add(crown);
   root.add(halo);
 
-  const auraRing = new THREE.Mesh(
-    new THREE.RingGeometry(2.1, 2.55, 36),
+  const auraRing = makeGroundRing(accentColor, 2.35, 0.48);
+  auraRing.visible = true;
+  root.add(auraRing);
+
+  const telegraphRing = makeGroundRing('#ef4444', 3.1, 0);
+  root.add(telegraphRing);
+
+  // Phase aura shell: hidden in phase 1, ignites in phase 2, rages in 3.
+  const phaseAura = new THREE.Mesh(
+    new THREE.SphereGeometry(1.55, 20, 14),
     new THREE.MeshBasicMaterial({
       color: accentColor,
       transparent: true,
-      opacity: 0.48,
-      side: THREE.DoubleSide
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      wireframe: true
     })
   );
-  auraRing.rotation.x = -Math.PI / 2;
-  auraRing.position.y = 0.08;
-  root.add(auraRing);
+  phaseAura.position.y = height * 0.48;
+  phaseAura.scale.y = height / 2.6;
+  phaseAura.visible = false;
+  root.add(phaseAura);
 
-  return { root, modelRoot, mixer, actions, currentAnim: 'idle', auraRing, halo };
+  return {
+    root,
+    modelRoot,
+    mixer,
+    actions,
+    currentAnim: 'idle',
+    auraRing,
+    telegraphRing,
+    phaseAura,
+    halo,
+    bossId,
+    accentColor,
+    height,
+    baseModelScale: modelRoot.scale.clone(),
+    glowMats: tint.glowMats,
+    bodyMats: tint.bodyMats,
+    hitFlash: 0,
+    measuredSpeed: 0
+  };
 }
 
-function transitionCreatureAnim(vis: CreatureVisual, state: CreatureAnimKey, dt: number) {
+function transitionCreatureAnim(vis: CreatureVisual, state: CreatureAnimKey, dt: number, timeScale = 1) {
   const next = vis.actions[state] ? state : 'idle';
   if (vis.currentAnim !== next) {
     const prevAct = vis.currentAnim ? vis.actions[vis.currentAnim] : undefined;
     const nextAct = vis.actions[next];
     if (nextAct) {
       nextAct.reset();
-      nextAct.setEffectiveTimeScale(next === 'attack' ? 1.35 : 1.0);
+      nextAct.setEffectiveWeight(1);
       nextAct.play();
       if (prevAct && prevAct !== nextAct) {
-        prevAct.crossFadeTo(nextAct, 0.16, true);
+        prevAct.crossFadeTo(nextAct, next === 'attack' || next === 'staggered' ? 0.08 : 0.16, true);
       }
       vis.currentAnim = next;
     }
   }
+  const act = vis.currentAnim ? vis.actions[vis.currentAnim] : undefined;
+  if (act) {
+    const target =
+      vis.currentAnim === 'attack' ? 1.35 :
+      vis.currentAnim === 'windup' ? 0.85 :
+      vis.currentAnim === 'staggered' ? 1.25 :
+      timeScale;
+    const cur = act.getEffectiveTimeScale();
+    act.setEffectiveTimeScale(cur + (target - cur) * Math.min(1, dt * 10));
+  }
   vis.mixer.update(dt);
+}
+
+function smoothYaw(current: number, target: number, dt: number, rate = 7): number {
+  let diff = target - current;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  const maxStep = rate * dt;
+  const step = diff * (1 - Math.exp(-dt * 10));
+  return current + THREE.MathUtils.clamp(step, -maxStep, maxStep);
+}
+
+/** Shared hit-flash / telegraph / lean presentation for enemies+bosses. */
+function applyCombatPresentation(
+  vis: CreatureVisual,
+  state: string,
+  stateTimer: number,
+  hp: number,
+  dt: number,
+  time: number
+) {
+  // Hit flash on HP drop (server-authoritative HP; purely cosmetic).
+  if (vis.lastHp !== undefined && hp < vis.lastHp - 0.5) {
+    vis.hitFlash = 1;
+  }
+  vis.lastHp = hp;
+  vis.hitFlash = Math.max(0, (vis.hitFlash || 0) - dt * 5.5);
+  const flash = vis.hitFlash || 0;
+
+  const windup = state === 'windup';
+  // Server wind-up durations run ~0.48–0.92s; progress drives urgency.
+  const windupProgress = windup ? THREE.MathUtils.clamp(1 - stateTimer / 0.8, 0, 1) : 0;
+  const pulse = windup ? 0.55 + windupProgress * 1.5 + Math.sin(time * 26) * 0.22 : 0;
+
+  for (const mat of vis.bodyMats || []) {
+    const base = (mat.userData.baseEmissiveIntensity as number) || 0;
+    mat.emissiveIntensity = base + flash * 1.5 + pulse * 0.35;
+    if (flash > 0.02) mat.emissive.setRGB(1, 0.32 + flash * 0.3, 0.25);
+    else if (mat.userData.baseEmissive !== undefined) mat.emissive.setHex(mat.userData.baseEmissive as number);
+  }
+  for (const mat of vis.glowMats || []) {
+    const base = (mat.userData.baseEmissiveIntensity as number) || 1;
+    mat.emissiveIntensity = base * (1 + pulse * 0.9 + flash * 0.8);
+  }
+
+  if (vis.telegraphRing) {
+    const ring = vis.telegraphRing;
+    const mat = ring.material as THREE.MeshBasicMaterial;
+    if (windup) {
+      ring.visible = true;
+      // Ring contracts toward the creature as the strike approaches.
+      const baseR = vis.bossId ? 3.1 : Math.max(0.85, (ENEMY_DEFS[vis.enemyType as EnemyType]?.attackRange || 2.2) * 0.55);
+      ring.scale.setScalar(baseR * (1.45 - windupProgress * 0.5));
+      mat.opacity = 0.28 + windupProgress * 0.55;
+      ring.rotation.z = time * 2.6;
+    } else if (state === 'attack') {
+      ring.visible = true;
+      ring.scale.multiplyScalar(1 + dt * 6);
+      mat.opacity = Math.max(0, mat.opacity - dt * 3.2);
+      if (mat.opacity <= 0.01) ring.visible = false;
+    } else {
+      ring.visible = false;
+      mat.opacity = 0;
+    }
+  }
+
+  // Anticipation crouch on wind-up, lunge lean on attack, reel on stagger.
+  if (vis.baseModelScale) {
+    const crouch = windup ? 1 - windupProgress * 0.07 : state === 'staggered' ? 0.96 : 1;
+    const punch = 1 + flash * 0.045;
+    const targetY = vis.baseModelScale.y * crouch;
+    vis.modelRoot.scale.y += (targetY - vis.modelRoot.scale.y) * Math.min(1, dt * 14);
+    if (!vis.bossId) {
+      // Boss x/z scale is owned by the phase-growth easing instead.
+      vis.modelRoot.scale.x = vis.baseModelScale.x * punch;
+      vis.modelRoot.scale.z = vis.baseModelScale.z * punch;
+    }
+  }
+  const leanTarget =
+    state === 'attack' ? 0.16 :
+    state === 'staggered' ? -0.2 :
+    windup ? -0.08 - windupProgress * 0.05 :
+    0;
+  vis.modelRoot.rotation.x += (leanTarget - vis.modelRoot.rotation.x) * Math.min(1, dt * 11);
+  if (state === 'staggered') {
+    vis.modelRoot.rotation.z = Math.sin(time * 30) * 0.035;
+  } else {
+    vis.modelRoot.rotation.z *= Math.max(0, 1 - dt * 10);
+  }
+}
+
+function measureSpeed(vis: CreatureVisual, pos: { x: number; z: number }, dt: number): number {
+  if (!vis.prevPos) vis.prevPos = new THREE.Vector3(pos.x, 0, pos.z);
+  const dx = pos.x - vis.prevPos.x;
+  const dz = pos.z - vis.prevPos.z;
+  vis.prevPos.set(pos.x, 0, pos.z);
+  const instant = dt > 0.001 ? Math.hypot(dx, dz) / dt : 0;
+  // Ignore teleport-sized jumps (respawn / dash) for clip-rate purposes.
+  const sane = instant > 22 ? vis.measuredSpeed || 0 : instant;
+  vis.measuredSpeed = (vis.measuredSpeed || 0) + (sane - (vis.measuredSpeed || 0)) * Math.min(1, dt * 7);
+  return vis.measuredSpeed;
 }
 
 export function animateEnemyVisual(
@@ -463,9 +785,18 @@ export function animateEnemyVisual(
   maxDrawDistance: number
 ) {
   if (e.state === 'dead') {
-    vis.root.visible = false;
+    // Play the death clip briefly instead of vanishing instantly.
+    if (vis.deathShownAt === undefined) vis.deathShownAt = time;
+    const elapsed = time - vis.deathShownAt;
+    vis.root.visible = elapsed < 1.5;
+    if (vis.root.visible) {
+      if (vis.hpBarGrp) vis.hpBarGrp.visible = false;
+      if (vis.telegraphRing) vis.telegraphRing.visible = false;
+      transitionCreatureAnim(vis, 'dead', dt);
+    }
     return;
   }
+  vis.deathShownAt = undefined;
 
   const distCam = Math.hypot(e.pos.x - cameraPos.x, e.pos.z - cameraPos.z);
   // Distance culling for mobile performance + ghost temporary invisibility
@@ -476,19 +807,34 @@ export function animateEnemyVisual(
   const hoverOffset =
     e.type === 'soul_wraith' || e.type === 'ghost' ? 0.45 + Math.sin(time * 3.0 + e.pos.x) * 0.18 : 0;
 
-  vis.root.position.set(e.pos.x, e.pos.y + hoverOffset, e.pos.z);
-  vis.root.rotation.y = e.yaw;
+  // x/z are interpolated by the engine toward the authoritative target;
+  // only hover height is eased here so smoothing is not defeated.
+  const targetY = e.pos.y + hoverOffset;
+  vis.root.position.y += (targetY - vis.root.position.y) * Math.min(1, dt * 12);
+  vis.root.rotation.y = smoothYaw(vis.root.rotation.y, e.yaw, dt, e.state === 'attack' ? 12 : 7);
 
   if (vis.auraRing) {
     vis.auraRing.rotation.z = time * 2.2;
+    const mat = vis.auraRing.material as THREE.MeshBasicMaterial;
+    mat.opacity = 0.26 + Math.sin(time * 3.4) * 0.09 + (e.state === 'windup' ? 0.25 : 0);
   }
 
   if (vis.hpBarGrp && vis.hpFill) {
-    vis.hpBarGrp.lookAt(cameraPos);
     const ratio = Math.max(0.001, e.hp / e.maxHp);
-    vis.hpFill.scale.x = ratio;
-    vis.hpFill.position.x = -(1 - ratio) * 0.54;
+    // Hide the bar at full HP while unaware; show once engaged/damaged.
+    vis.hpBarGrp.visible = ratio < 0.999 || e.state === 'chase' || e.state === 'windup' || e.state === 'attack';
+    if (vis.hpBarGrp.visible) {
+      vis.hpBarGrp.lookAt(cameraPos);
+      vis.hpFill.scale.x = ratio;
+      vis.hpFill.position.x = -(1 - ratio) * 0.54;
+      (vis.hpFill.material as THREE.MeshBasicMaterial).color.set(
+        ratio > 0.5 ? 0xdc2626 : ratio > 0.25 ? 0xf97316 : 0xfacc15
+      );
+    }
   }
+
+  const speed = measureSpeed(vis, e.pos, dt);
+  applyCombatPresentation(vis, e.state, e.stateTimer, e.hp, dt, time);
 
   const animKey: CreatureAnimKey =
     e.state === 'staggered'
@@ -505,7 +851,9 @@ export function animateEnemyVisual(
       ? 'walk'
       : 'idle';
 
-  transitionCreatureAnim(vis, animKey, dt);
+  const nominal = animKey === 'chase' ? ENEMY_DEFS[e.type].speed : ENEMY_DEFS[e.type].speed * 0.35;
+  const rate = THREE.MathUtils.clamp(speed / Math.max(0.6, nominal), 0.5, 1.55);
+  transitionCreatureAnim(vis, animKey, dt, rate);
 }
 
 export function animateBossVisual(vis: CreatureVisual, b: BossState, time: number, dt: number) {
@@ -514,15 +862,59 @@ export function animateBossVisual(vis: CreatureVisual, b: BossState, time: numbe
     return;
   }
   vis.root.visible = true;
-  vis.root.position.set(b.pos.x, b.pos.y, b.pos.z);
-  vis.root.rotation.y = b.yaw;
+  // x/z interpolated by engine; ease height (queen hover handled server-side).
+  vis.root.position.y += (b.pos.y - vis.root.position.y) * Math.min(1, dt * 12);
+  vis.root.rotation.y = smoothYaw(vis.root.rotation.y, b.yaw, dt, b.state === 'attack' ? 10 : 5.5);
 
-  if (vis.halo) vis.halo.rotation.y = time * 1.4;
-  if (vis.auraRing) {
-    vis.auraRing.visible = b.phase >= 2 || b.state === 'windup' || b.state === 'intro';
-    vis.auraRing.rotation.z = time * 1.8;
-    vis.auraRing.scale.setScalar(1 + Math.sin(time * 4) * 0.08);
+  const hpRatio = Math.max(0, b.hp / b.maxHp);
+  const phase = b.phase || (hpRatio <= 0.33 ? 3 : hpRatio <= 0.66 ? 2 : 1);
+  const enraged = phase >= 3;
+  const awakened = phase >= 2;
+
+  if (vis.halo) {
+    vis.halo.rotation.y = time * (enraged ? 2.6 : awakened ? 1.9 : 1.4);
+    vis.halo.position.y = (vis.height || 4) + 0.45 + Math.sin(time * 2.2) * 0.07;
+    const hs = enraged ? 1.22 : awakened ? 1.1 : 1;
+    vis.halo.scale.setScalar(hs);
   }
+  if (vis.auraRing) {
+    vis.auraRing.visible = awakened || b.state === 'windup' || b.state === 'intro';
+    vis.auraRing.rotation.z = time * (enraged ? 3.0 : 1.8);
+    const base = enraged ? 1.28 : awakened ? 1.12 : 1;
+    vis.auraRing.scale.setScalar(2.35 * base * (1 + Math.sin(time * 4) * 0.06));
+    (vis.auraRing.material as THREE.MeshBasicMaterial).opacity = enraged ? 0.72 : 0.48;
+  }
+  if (vis.phaseAura) {
+    vis.phaseAura.visible = awakened && b.state !== 'dormant' && b.state !== 'dead';
+    if (vis.phaseAura.visible) {
+      const mat = vis.phaseAura.material as THREE.MeshBasicMaterial;
+      mat.opacity = (enraged ? 0.3 : 0.17) + Math.sin(time * (enraged ? 7 : 4.5)) * 0.07;
+      vis.phaseAura.rotation.y = time * (enraged ? 1.6 : 0.9);
+      const s = enraged ? 1.14 : 1.02;
+      vis.phaseAura.scale.set(s, ((vis.height || 4) / 2.6) * s, s);
+    }
+  }
+
+  // Phase growth: bosses visibly swell as phases advance (cosmetic only;
+  // server hitbox/position unchanged).
+  if (vis.baseModelScale) {
+    const growth = enraged ? 1.09 : awakened ? 1.045 : 1;
+    const tx = vis.baseModelScale.x * growth;
+    const tz = vis.baseModelScale.z * growth;
+    vis.modelRoot.scale.x += (tx - vis.modelRoot.scale.x) * Math.min(1, dt * 2.5);
+    vis.modelRoot.scale.z += (tz - vis.modelRoot.scale.z) * Math.min(1, dt * 2.5);
+  }
+  // Eye/glow escalation with phase.
+  for (const mat of vis.glowMats || []) {
+    const base = (mat.userData.baseEmissiveIntensity as number) || 1;
+    mat.emissiveIntensity = Math.max(
+      mat.emissiveIntensity,
+      base * (enraged ? 2.1 : awakened ? 1.55 : 1)
+    );
+  }
+
+  const speed = measureSpeed(vis, b.pos, dt);
+  applyCombatPresentation(vis, b.state, b.stateTimer, b.hp, dt, time);
 
   const animKey: CreatureAnimKey =
     b.state === 'dead'
@@ -537,5 +929,7 @@ export function animateBossVisual(vis: CreatureVisual, b: BossState, time: numbe
       ? 'chase'
       : 'idle';
 
-  transitionCreatureAnim(vis, animKey, dt);
+  const nominal = BOSS_DEFS[b.id].speed;
+  const rate = THREE.MathUtils.clamp(speed / Math.max(0.8, nominal), 0.55, 1.5);
+  transitionCreatureAnim(vis, animKey, dt, rate);
 }

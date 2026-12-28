@@ -9,6 +9,23 @@ import {
 } from '../../../shared/types';
 import { assetManager, ModelKey } from './assetLoader';
 
+/**
+ * Character presentation: rigs, appearance (hair/outfit/cloak/accessory),
+ * gear attachment and animation blending.
+ *
+ * Model reality (verified by inspecting the bundled GLBs): every player
+ * model is a single skinned body split into Body/Head/Legs/Feet meshes.
+ * There is NO separate hair mesh to swap — hair is one material primitive
+ * inside the Head mesh (Hair / Hair_Black / Hair_Brown / Hair_White, or
+ * White+DarkBrown on q_woman_med). The 12 hairstyles are therefore built
+ * as genuinely different silhouettes from attachment geometry (locks,
+ * braids, buns, shells, fins, curls…) anchored to the Head bone and
+ * tinted with the chosen hair colour, over the model's base hair cap.
+ * Style 7 (Shaved Sides) is the one material-led variant: the base cap
+ * is blended toward the skin tone so it reads as a close crop, plus a
+ * short top strip.
+ */
+
 export interface HumanoidRig {
   root: THREE.Group;
   modelRoot: THREE.Group;
@@ -26,6 +43,47 @@ export interface HumanoidRig {
   currentWeaponId?: WeaponId;
   currentShieldId?: ShieldId;
   currentHelmetId?: HelmetId;
+  // --- additive presentation state (optional; older callers ignore) ---
+  /** Second, delayed weapon-trail arc for combo/heavy swings. */
+  trailArc?: THREE.Mesh;
+  /** Translucent shell shown while server i-frames are active. */
+  iframeShell?: THREE.Mesh;
+  /** Ring flashed during the parry window / on guard. */
+  guardRing?: THREE.Mesh;
+  /** Procedural cloak (present when a cloak colour is chosen). */
+  cloakMesh?: THREE.Object3D;
+  /** Smoothed procedural lean, radians. */
+  leanX?: number;
+  leanZ?: number;
+  /** Accumulated rig clock for sway/idle motion. */
+  animClock?: number;
+  /** Rest-pose modelRoot scale, for squash/stretch reactions. */
+  baseModelScale?: THREE.Vector3;
+}
+
+export interface HumanoidAnimOptions {
+  /** Actual ground speed in m/s (measured from rig motion). Matches
+   *  locomotion clip rate to velocity so feet do not slide. */
+  speed?: number;
+  /** Desired forward lean in radians (+ = into the run / uphill). */
+  leanForward?: number;
+  /** Desired side lean in radians (+ = lean to character's left). */
+  leanSide?: number;
+  /** 0..1 guard/parry-window flash strength. */
+  guardFlash?: number;
+  /** 0..1 i-frame shell strength (server iFrames or predicted dodge). */
+  iframeStrength?: number;
+}
+
+type ExtendedAppearance = CharacterAppearance & {
+  cloakColor?: string;
+  outfitColor?: string;
+  accessory?: number;
+};
+
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+function safeColor(value: unknown, fallback: string): THREE.Color {
+  return new THREE.Color(typeof value === 'string' && HEX_RE.test(value) ? value : fallback);
 }
 
 function selectCharacterModelKey(appearance: CharacterAppearance): ModelKey {
@@ -42,58 +100,104 @@ function selectCharacterModelKey(appearance: CharacterAppearance): ModelKey {
   return 'char_q_man_adv';
 }
 
-function applyAppearanceToMaterials(model: THREE.Object3D, appearance: CharacterAppearance) {
+/**
+ * Tint the model's material primitives from the appearance. Classification
+ * is per-mesh because material names repeat with different meanings
+ * (e.g. "Brown" is eyes on the head mesh but leather on the legs;
+ * "White"/"DarkBrown" are hair on q_woman_med's head).
+ */
+function applyAppearanceToMaterials(model: THREE.Object3D, appearance: ExtendedAppearance) {
   const armor = ARMORS[appearance.armorPreset] || ARMORS.oathkeeper;
-  const skinCol = new THREE.Color(appearance.skinTone);
-  const hairCol = new THREE.Color(appearance.hairColor);
-  const primaryCol = new THREE.Color(armor.primaryColor);
+  const skinCol = safeColor(appearance.skinTone, '#e2b698');
+  const hairCol = safeColor(appearance.hairColor, '#18181f');
+  const outfitCol = safeColor(appearance.outfitColor, armor.primaryColor);
+  const hasOutfit = typeof appearance.outfitColor === 'string' && HEX_RE.test(appearance.outfitColor);
   const trimCol = new THREE.Color(armor.trimColor);
-  const cloakCol = new THREE.Color(armor.cloakColor);
-  const eyeHex = appearance.eyeColor || (appearance.facePreset === 2 ? '#67e8f9' : appearance.facePreset === 3 ? '#fbbf24' : '#38bdf8');
+  const cloakCol = safeColor(appearance.cloakColor, armor.cloakColor);
+  const eyeHex =
+    appearance.eyeColor ||
+    (appearance.facePreset === 2 ? '#67e8f9' : appearance.facePreset === 3 ? '#fbbf24' : '#38bdf8');
+  const hairStyle = Math.max(0, Math.min(11, Math.floor(appearance.hairStyle || 0)));
 
-  const clonedMats = new Map<THREE.Material, THREE.Material>();
+  const clonedMats = new Map<string, THREE.Material>();
 
   model.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
+    const meshName = (mesh.name || '').toLowerCase();
+    const isHead = meshName.includes('head');
 
     const handleMat = (orig: THREE.Material): THREE.Material => {
-      if (clonedMats.has(orig)) return clonedMats.get(orig)!;
-      const m = orig.clone() as THREE.MeshStandardMaterial;
-      const n = (m.name || '').toLowerCase();
+      const n = (orig.name || '').toLowerCase();
+      // Category decides the clone so the same source material can be
+      // hair on the head and leather on the legs.
+      let cat = 'other';
+      if (n.includes('skin')) cat = 'skin';
+      else if (n.includes('hair') || n.includes('eyebrow') || n.includes('beard')) cat = 'hair';
+      else if (isHead && (n === 'white' || n === 'darkbrown')) cat = 'hair';
+      else if (n.includes('eye')) cat = 'eye';
+      else if (isHead && (n === 'brown' || n === 'black')) cat = 'eye'; // female eye/brow primitive
+      else if (n.includes('gold') || n.includes('yellow')) cat = 'trim';
+      else if (n.includes('armor') || n.includes('metal')) cat = 'armor';
+      else if (
+        n.includes('green') || n.includes('purple') || n.includes('blue') ||
+        n.includes('swat') || n === 'white'
+      ) cat = 'outfit';
+      else if (
+        n.includes('brown') || n.includes('beige') || n.includes('black') ||
+        n.includes('grey') || n.includes('gray')
+      ) cat = 'cloak';
 
-      if (n.includes('skin')) {
+      const key = `${cat}|${orig.uuid}`;
+      const cached = clonedMats.get(key);
+      if (cached) return cached;
+      const m = orig.clone() as THREE.MeshStandardMaterial;
+
+      if (cat === 'skin') {
         m.color.copy(skinCol);
-        m.roughness = 0.65;
-      } else if (n.includes('hair') || n.includes('eyebrow') || n.includes('beard')) {
+        m.roughness = 0.62;
+        m.metalness = 0;
+      } else if (cat === 'hair') {
         m.color.copy(hairCol);
-        m.roughness = 0.72;
-      } else if (n.includes('eye')) {
+        // Shaved Sides: blend the cap toward skin so it reads as stubble.
+        if (hairStyle === 7) m.color.lerp(skinCol, 0.5);
+        m.roughness = hairStyle === 7 ? 0.95 : 0.68;
+        m.metalness = 0;
+      } else if (cat === 'eye') {
         m.color.set(eyeHex);
+        m.roughness = 0.25;
         if (appearance.facePreset >= 2) {
           m.emissive.set(eyeHex);
           m.emissiveIntensity = 0.85;
+        } else {
+          // Slight glow keeps the chosen eye colour readable in game light.
+          m.emissive.set(eyeHex);
+          m.emissiveIntensity = 0.28;
         }
-      } else if (n.includes('gold') || n.includes('yellow')) {
+      } else if (cat === 'trim') {
         m.color.copy(trimCol);
         m.metalness = 0.82;
         m.roughness = 0.28;
-      } else if (
-        n.includes('armor') ||
-        n.includes('metal') ||
-        n.includes('blue') ||
-        n.includes('green') ||
-        n.includes('purple')
-      ) {
-        m.color.copy(primaryCol);
-        m.metalness = armor.metalness * 0.85;
-        m.roughness = 0.4;
-      } else if (n.includes('brown') || n.includes('beige') || n.includes('black') || n.includes('grey')) {
-        m.color.copy(cloakCol).lerp(primaryCol, 0.35);
-        m.roughness = 0.76;
+      } else if (cat === 'armor') {
+        // Plate follows the outfit tint (darkened) when one is chosen,
+        // otherwise the armour preset's primary colour.
+        m.color.copy(outfitCol);
+        if (hasOutfit) m.color.multiplyScalar(0.82);
+        m.metalness = Math.max(0.35, armor.metalness * 0.85);
+        m.roughness = 0.38;
+      } else if (cat === 'outfit') {
+        m.color.copy(outfitCol);
+        if (n.includes('light')) m.color.lerp(new THREE.Color('#ffffff'), 0.22);
+        m.metalness = armor.metalness * 0.3;
+        m.roughness = 0.72;
+      } else if (cat === 'cloak') {
+        // Leather / cloak cloth takes the chosen cloak colour.
+        m.color.copy(cloakCol).lerp(outfitCol, 0.22);
+        m.metalness = 0.05;
+        m.roughness = 0.82;
       }
 
-      clonedMats.set(orig, m);
+      clonedMats.set(key, m);
       return m;
     };
 
@@ -103,6 +207,314 @@ function applyAppearanceToMaterials(model: THREE.Object3D, appearance: Character
       mesh.material = handleMat(mesh.material);
     }
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Procedural attachments (hair / accessory / cloak / beard)           */
+/* ------------------------------------------------------------------ */
+
+// Shared unit geometries — scaled per part, never allocated per rig.
+const GEO_SPHERE = new THREE.SphereGeometry(0.5, 14, 10);
+const GEO_CONE = new THREE.ConeGeometry(0.5, 1, 10);
+const GEO_BOX = new THREE.BoxGeometry(1, 1, 1);
+const GEO_CAPSULE = new THREE.CapsuleGeometry(0.5, 1, 4, 10);
+const GEO_TORUS = new THREE.TorusGeometry(0.5, 0.09, 8, 20);
+
+interface PartSpec {
+  geo: THREE.BufferGeometry;
+  mat: THREE.Material;
+  pos: [number, number, number];
+  scale: [number, number, number];
+  rot?: [number, number, number];
+}
+
+function addParts(parent: THREE.Group, parts: PartSpec[]) {
+  for (const p of parts) {
+    const mesh = new THREE.Mesh(p.geo, p.mat);
+    mesh.position.set(p.pos[0], p.pos[1], p.pos[2]);
+    mesh.scale.set(p.scale[0], p.scale[1], p.scale[2]);
+    if (p.rot) mesh.rotation.set(p.rot[0], p.rot[1], p.rot[2]);
+    mesh.castShadow = true;
+    parent.add(mesh);
+  }
+}
+
+/**
+ * Create a group parented to `bone` whose local axes match the model
+ * (x = character's left, y = up, z = forward) at rest pose and whose
+ * units are metres, regardless of the bone's world scale/orientation.
+ * `worldPos` is where the group origin sits at rest.
+ */
+function alignedBoneGroup(
+  bone: THREE.Object3D | null,
+  modelRoot: THREE.Group,
+  worldPos: THREE.Vector3
+): THREE.Group {
+  const group = new THREE.Group();
+  modelRoot.updateMatrixWorld(true);
+  if (!bone) {
+    group.position.copy(modelRoot.worldToLocal(worldPos.clone()));
+    const s = new THREE.Vector3();
+    modelRoot.getWorldScale(s);
+    group.scale.setScalar(s.x > 0.001 ? 1 / s.x : 1);
+    modelRoot.add(group);
+    return group;
+  }
+  bone.updateMatrixWorld(true);
+  const boneQuat = new THREE.Quaternion();
+  bone.getWorldQuaternion(boneQuat);
+  const modelQuat = new THREE.Quaternion();
+  modelRoot.getWorldQuaternion(modelQuat);
+  group.quaternion.copy(boneQuat.invert().multiply(modelQuat));
+  const boneScale = new THREE.Vector3();
+  bone.getWorldScale(boneScale);
+  group.scale.setScalar(boneScale.x > 0.001 ? 1 / boneScale.x : 1);
+  group.position.copy(bone.worldToLocal(worldPos.clone()));
+  bone.add(group);
+  return group;
+}
+
+interface HeadMetrics {
+  center: THREE.Vector3;
+  size: THREE.Vector3;
+}
+
+function measureHead(modelRoot: THREE.Group, baseH: number): HeadMetrics {
+  modelRoot.updateMatrixWorld(true);
+  let headMesh: THREE.Object3D | null = null;
+  modelRoot.traverse((o) => {
+    if (!headMesh && (o as THREE.Mesh).isMesh && o.name.toLowerCase().includes('head')) {
+      headMesh = o;
+    }
+  });
+  if (headMesh) {
+    const box = new THREE.Box3().setFromObject(headMesh);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+    // Sanity-clamp: skinned bounds can include stray bind-pose verts.
+    if (size.y > 0.12 && size.y < baseH * 0.45 && size.x > 0.08 && size.x < 0.7) {
+      return { center, size };
+    }
+  }
+  const k = baseH / 1.9;
+  return {
+    center: new THREE.Vector3(0, baseH * 0.875, 0),
+    size: new THREE.Vector3(0.27 * k, 0.36 * k, 0.29 * k)
+  };
+}
+
+/**
+ * The 12 hairstyles. Coordinates are metres relative to head centre
+ * (+z forward). `w/h/d` are the measured head size so styles fit both
+ * the male and female models.
+ */
+function buildHairStyle(
+  style: number,
+  hairMat: THREE.Material,
+  trimMat: THREE.Material,
+  size: THREE.Vector3
+): PartSpec[] {
+  const w = size.x;
+  const h = size.y;
+  const d = size.z;
+  const top = h * 0.46;
+  const back = -d * 0.42;
+  const side = w * 0.5;
+  const S = GEO_SPHERE, C = GEO_CONE, B = GEO_BOX, CAP = GEO_CAPSULE, T = GEO_TORUS;
+  const parts: PartSpec[] = [];
+
+  switch (style) {
+    case 1: // Flowing Locks — long back fall + side locks
+      parts.push(
+        // Scalp cap so the crown is not bald between the side locks (QA fix).
+        { geo: S, mat: hairMat, pos: [0, top + 0.01, -d * 0.22], scale: [w * 1.05, h * 0.62, d * 1.0] },
+        { geo: CAP, mat: hairMat, pos: [0, -h * 0.85, back - 0.03], scale: [w * 0.85, h * 1.55, d * 0.42], rot: [0.1, 0, 0] },
+        { geo: CAP, mat: hairMat, pos: [-side - 0.015, -h * 0.55, -0.02], scale: [0.075, h * 0.95, 0.1] },
+        { geo: CAP, mat: hairMat, pos: [side + 0.015, -h * 0.55, -0.02], scale: [0.075, h * 0.95, 0.1] }
+      );
+      break;
+    case 2: // Twin Braids — segmented chains over each shoulder
+      for (const sx of [-1, 1]) {
+        for (let i = 0; i < 5; i++) {
+          const r = 0.058 - i * 0.007;
+          parts.push({
+            geo: S, mat: hairMat,
+            pos: [sx * (side + 0.03 - i * 0.004), -h * 0.12 - i * h * 0.3, d * 0.24],
+            scale: [r * 2, r * 2.15, r * 2]
+          });
+        }
+        parts.push({
+          geo: T, mat: trimMat,
+          pos: [sx * (side + 0.01), -h * 1.42, d * 0.24],
+          scale: [0.07, 0.07, 0.07], rot: [Math.PI / 2, 0, 0]
+        });
+      }
+      break;
+    case 3: // Ashen Bob — rounded shell to the jaw + straight fringe
+      parts.push(
+        { geo: S, mat: hairMat, pos: [0, h * 0.16, -d * 0.3], scale: [w * 1.16, h * 1.05, d * 1.1] },
+        { geo: CAP, mat: hairMat, pos: [-side, -h * 0.25, -0.01], scale: [0.07, h * 0.55, 0.1] },
+        { geo: CAP, mat: hairMat, pos: [side, -h * 0.25, -0.01], scale: [0.07, h * 0.55, 0.1] },
+        { geo: S, mat: hairMat, pos: [0, top - 0.02, d * 0.34], scale: [w * 0.84, h * 0.34, 0.09], rot: [0.12, 0, 0] }
+      );
+      break;
+    case 4: // Crowned Mane — voluminous shell, spikes, long back
+      parts.push(
+        { geo: S, mat: hairMat, pos: [0, h * 0.2, -d * 0.32], scale: [w * 1.28, h * 1.15, d * 1.2] },
+        { geo: CAP, mat: hairMat, pos: [0, -h * 0.8, back - 0.05], scale: [w * 1.05, h * 1.3, d * 0.5], rot: [0.12, 0, 0] }
+      );
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 6 - 0.5) * Math.PI * 1.15;
+        parts.push({
+          geo: C, mat: hairMat,
+          pos: [Math.sin(a) * w * 0.52, top + 0.03, -Math.cos(a) * d * 0.3],
+          scale: [0.09, 0.22, 0.09], rot: [Math.cos(a) * 0.35, 0, -Math.sin(a) * 0.55]
+        });
+      }
+      break;
+    case 5: // Warrior Topknot — knot + short tail
+      parts.push(
+        { geo: S, mat: hairMat, pos: [0, top + 0.055, -d * 0.1], scale: [0.15, 0.14, 0.15] },
+        { geo: T, mat: trimMat, pos: [0, top + 0.01, -d * 0.1], scale: [0.13, 0.13, 0.13], rot: [Math.PI / 2, 0, 0] },
+        { geo: CAP, mat: hairMat, pos: [0, top - h * 0.32, back - 0.02], scale: [0.085, h * 0.62, 0.085], rot: [0.22, 0, 0] }
+      );
+      break;
+    case 6: // Moonlit Ponytail — high tie, long tapered tail
+      parts.push(
+        { geo: S, mat: hairMat, pos: [0, top + 0.02, back + 0.02], scale: [0.13, 0.12, 0.13] },
+        { geo: T, mat: trimMat, pos: [0, top - 0.01, back], scale: [0.11, 0.11, 0.11], rot: [Math.PI / 2.4, 0, 0] },
+        { geo: C, mat: hairMat, pos: [0, -h * 0.55, back - 0.09], scale: [0.17, h * 2.1, 0.17], rot: [Math.PI + 0.16, 0, 0] }
+      );
+      break;
+    case 7: // Shaved Sides — close-crop cap (material blend) + top strip
+      parts.push({
+        geo: S, mat: hairMat, pos: [0, top + 0.005, -d * 0.05],
+        scale: [w * 0.55, 0.09, d * 0.98], rot: [-0.06, 0, 0]
+      });
+      break;
+    case 8: // Wild Curls — clustered curl spheres
+      {
+        const curls: Array<[number, number, number, number]> = [
+          [0, top + 0.03, 0, 0.19], [-side * 0.8, top - 0.02, d * 0.18, 0.16],
+          [side * 0.8, top - 0.02, d * 0.18, 0.16], [-side, h * 0.08, -d * 0.1, 0.17],
+          [side, h * 0.08, -d * 0.1, 0.17], [0, top - 0.01, back, 0.18],
+          [-side * 0.55, -h * 0.22, back + 0.01, 0.15], [side * 0.55, -h * 0.22, back + 0.01, 0.15],
+          [0, -h * 0.3, back - 0.02, 0.16], [-w * 0.28, top + 0.05, -d * 0.28, 0.15],
+          [w * 0.28, top + 0.05, -d * 0.28, 0.15]
+        ];
+        for (const [x, y, z, r] of curls) {
+          parts.push({ geo: S, mat: hairMat, pos: [x, y, z], scale: [r * 0.8, r * 0.74, r * 0.8] });
+        }
+      }
+      break;
+    case 9: // Braided Crown — ring of braid beads + back fall
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        parts.push({
+          geo: S, mat: hairMat,
+          pos: [Math.sin(a) * w * 0.5, top + 0.005 + Math.cos(a * 2) * 0.008, Math.cos(a) * d * 0.46],
+          scale: [0.075, 0.068, 0.075]
+        });
+      }
+      parts.push({
+        geo: CAP, mat: hairMat, pos: [0, -h * 0.62, back - 0.04],
+        scale: [w * 0.72, h * 1.05, d * 0.4], rot: [0.08, 0, 0]
+      });
+      break;
+    case 10: // Ashen Undercut — long swept side, cropped other side
+      parts.push(
+        { geo: CAP, mat: hairMat, pos: [-side - 0.005, -h * 0.35, -d * 0.05], scale: [0.085, h * 0.62, 0.13], rot: [0, 0, 0.05] },
+        { geo: S, mat: hairMat, pos: [-w * 0.12, top, d * 0.1], scale: [w * 1.0, 0.12, d * 0.85], rot: [0.1, 0, -0.18] },
+        { geo: CAP, mat: hairMat, pos: [-side, -h * 0.85, d * 0.14], scale: [0.07, h * 0.65, 0.09] }
+      );
+      break;
+    case 11: // Veiled Waves — wide wavy fall + front strands
+      parts.push(
+        { geo: S, mat: hairMat, pos: [0, top + 0.01, -d * 0.22], scale: [w * 1.05, h * 0.62, d * 1.0] },
+        { geo: CAP, mat: hairMat, pos: [-w * 0.3, -h * 0.78, back - 0.02], scale: [w * 0.48, h * 1.5, d * 0.4], rot: [0.09, 0, 0.07] },
+        { geo: CAP, mat: hairMat, pos: [w * 0.3, -h * 0.78, back - 0.02], scale: [w * 0.48, h * 1.5, d * 0.4], rot: [0.09, 0, -0.07] },
+        { geo: CAP, mat: hairMat, pos: [-side - 0.01, -h * 0.6, d * 0.22], scale: [0.06, h * 0.85, 0.08], rot: [0, 0, 0.05] },
+        { geo: CAP, mat: hairMat, pos: [side + 0.01, -h * 0.6, d * 0.22], scale: [0.06, h * 0.85, 0.08], rot: [0, 0, -0.05] },
+        { geo: S, mat: hairMat, pos: [0, top - 0.015, d * 0.36], scale: [w * 0.8, h * 0.3, 0.08], rot: [0.14, 0, 0] }
+      );
+      break;
+    default: // 0 Noble Sweep — swept fringe wedge over the base cap
+      parts.push(
+        { geo: S, mat: hairMat, pos: [w * 0.08, top - 0.01, d * 0.18], scale: [w * 0.98, 0.11, d * 0.72], rot: [0.18, 0, 0.12] },
+        { geo: CAP, mat: hairMat, pos: [0, -h * 0.3, back - 0.01], scale: [w * 0.72, h * 0.62, d * 0.36], rot: [0.07, 0, 0] }
+      );
+      break;
+  }
+  return parts;
+}
+
+function buildAccessory(
+  accessory: number,
+  mats: { trim: THREE.Material; silver: THREE.Material; dark: THREE.Material; crimson: THREE.Material; cloak: THREE.Material },
+  size: THREE.Vector3,
+  headGroup: THREE.Group,
+  chestGroup: THREE.Group | null,
+  baseH: number
+) {
+  const w = size.x, h = size.y, d = size.z;
+  const top = h * 0.46;
+  switch (accessory) {
+    case 1: // Silver Circlet
+      addParts(headGroup, [
+        { geo: GEO_TORUS, mat: mats.silver, pos: [0, top - 0.05, 0], scale: [w * 1.16, d * 1.16, 0.55], rot: [Math.PI / 2, 0, 0] },
+        { geo: GEO_SPHERE, mat: mats.trim, pos: [0, top - 0.06, d * 0.56], scale: [0.045, 0.06, 0.03] }
+      ]);
+      break;
+    case 2: // Oath Pendant (chest)
+      if (chestGroup) {
+        addParts(chestGroup, [
+          { geo: GEO_TORUS, mat: mats.silver, pos: [0, 0.1, 0.17], scale: [0.3, 0.36, 0.35], rot: [0.35, 0, 0] },
+          { geo: GEO_CONE, mat: mats.trim, pos: [0, -0.09, 0.24], scale: [0.09, 0.16, 0.05], rot: [Math.PI, 0, 0] }
+        ]);
+      }
+      break;
+    case 3: // Raven Feather
+      addParts(headGroup, [
+        { geo: GEO_CONE, mat: mats.dark, pos: [w * 0.52, top + 0.1, -d * 0.12], scale: [0.055, 0.42, 0.13], rot: [0.5, 0, -0.42] },
+        { geo: GEO_SPHERE, mat: mats.silver, pos: [w * 0.47, top - 0.03, -d * 0.05], scale: [0.045, 0.045, 0.045] }
+      ]);
+      break;
+    case 4: // Moon Earring
+      addParts(headGroup, [
+        { geo: GEO_TORUS, mat: mats.silver, pos: [-w * 0.54, -h * 0.16, 0], scale: [0.085, 0.11, 0.085], rot: [0, Math.PI / 2, 0] },
+        { geo: GEO_SPHERE, mat: mats.trim, pos: [-w * 0.54, -h * 0.3, 0], scale: [0.04, 0.055, 0.04] }
+      ]);
+      break;
+    case 5: // Battle Scarf (neck wrap + tail, cloak colour)
+      if (chestGroup) {
+        addParts(chestGroup, [
+          { geo: GEO_TORUS, mat: mats.cloak, pos: [0, baseH * 0.115, 0.01], scale: [0.42, 0.42, 0.8], rot: [Math.PI / 2, 0, 0] },
+          { geo: GEO_BOX, mat: mats.cloak, pos: [0.14, -0.12, -0.2], scale: [0.17, 0.62, 0.035], rot: [0.18, 0, 0.08] }
+        ]);
+      }
+      break;
+    case 6: // Rune Brooch (chest)
+      if (chestGroup) {
+        addParts(chestGroup, [
+          { geo: GEO_TORUS, mat: mats.trim, pos: [-0.17, 0.06, 0.21], scale: [0.14, 0.14, 0.5] },
+          { geo: GEO_SPHERE, mat: mats.crimson, pos: [-0.17, 0.06, 0.24], scale: [0.055, 0.055, 0.04] }
+        ]);
+      }
+      break;
+    case 7: // Crimson Ribbon (bow at back of head)
+      addParts(headGroup, [
+        { geo: GEO_CONE, mat: mats.crimson, pos: [-0.09, top - 0.02, -d * 0.52], scale: [0.13, 0.2, 0.05], rot: [0, 0, Math.PI / 2.4] },
+        { geo: GEO_CONE, mat: mats.crimson, pos: [0.09, top - 0.02, -d * 0.52], scale: [0.13, 0.2, 0.05], rot: [0, 0, -Math.PI / 2.4] },
+        { geo: GEO_SPHERE, mat: mats.crimson, pos: [0, top - 0.02, -d * 0.54], scale: [0.06, 0.06, 0.05] },
+        { geo: GEO_BOX, mat: mats.crimson, pos: [-0.05, top - h * 0.42, -d * 0.55], scale: [0.07, h * 0.75, 0.025], rot: [0.1, 0, 0.1] },
+        { geo: GEO_BOX, mat: mats.crimson, pos: [0.05, top - h * 0.42, -d * 0.55], scale: [0.07, h * 0.75, 0.025], rot: [0.1, 0, -0.1] }
+      ]);
+      break;
+    default:
+      break;
+  }
 }
 
 function attachModelToBone(
@@ -131,7 +543,8 @@ function attachModelToBone(
   slot.add(child);
 }
 
-export function createCharacterRig(appearance: CharacterAppearance): HumanoidRig {
+export function createCharacterRig(appearanceIn: CharacterAppearance): HumanoidRig {
+  const appearance = appearanceIn as ExtendedAppearance;
   const root = new THREE.Group();
   const modelKey = selectCharacterModelKey(appearance);
   const baseH = appearance.gender === 'female' ? 1.82 : 1.92;
@@ -149,18 +562,23 @@ export function createCharacterRig(appearance: CharacterAppearance): HumanoidRig
 
   applyAppearanceToMaterials(modelRoot, appearance);
   root.add(modelRoot);
+  root.updateMatrixWorld(true);
 
   const rightHandBone =
+    modelRoot.getObjectByName('Hand.R') ||
     modelRoot.getObjectByName('HandR') ||
-    modelRoot.getObjectByName('MiddleHandR') ||
-    modelRoot.getObjectByName('PalmR') ||
+    modelRoot.getObjectByName('MiddleHand.R') ||
+    modelRoot.getObjectByName('Palm.R') ||
     null;
   const leftHandBone =
+    modelRoot.getObjectByName('Hand.L') ||
     modelRoot.getObjectByName('HandL') ||
-    modelRoot.getObjectByName('MiddleHandL') ||
-    modelRoot.getObjectByName('PalmL') ||
+    modelRoot.getObjectByName('MiddleHand.L') ||
+    modelRoot.getObjectByName('Palm.L') ||
     null;
   const headBone = modelRoot.getObjectByName('Head') || null;
+  const chestBone =
+    modelRoot.getObjectByName('Chest') || modelRoot.getObjectByName('Torso') || null;
 
   const rightWeaponSlot = new THREE.Group();
   const leftWeaponSlot = new THREE.Group();
@@ -169,6 +587,92 @@ export function createCharacterRig(appearance: CharacterAppearance): HumanoidRig
   if (leftHandBone) leftHandBone.add(leftWeaponSlot);
   if (headBone) headBone.add(headSlot);
 
+  /* Appearance attachments ---------------------------------------- */
+  const armor = ARMORS[appearance.armorPreset] || ARMORS.oathkeeper;
+  const hairMat = new THREE.MeshStandardMaterial({
+    color: safeColor(appearance.hairColor, '#18181f'),
+    roughness: 0.68,
+    metalness: 0
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(armor.trimColor),
+    roughness: 0.3,
+    metalness: 0.8
+  });
+  const cloakColor = safeColor(appearance.cloakColor, armor.cloakColor);
+  const cloakMat = new THREE.MeshStandardMaterial({
+    color: cloakColor,
+    roughness: 0.86,
+    metalness: 0.02,
+    side: THREE.DoubleSide
+  });
+
+  const head = measureHead(modelRoot, baseH);
+  const headGroup = alignedBoneGroup(headBone, modelRoot, head.center);
+  const hairStyle = Math.max(0, Math.min(11, Math.floor(appearance.hairStyle || 0)));
+  addParts(headGroup, buildHairStyle(hairStyle, hairMat, trimMat, head.size));
+
+  // Facial hair overlay (male): 1 noble beard, 2 goatee, 3 full beard.
+  const facialHair = appearance.gender === 'male' ? Math.floor(appearance.facialHair || 0) : 0;
+  if (facialHair > 0) {
+    const hw = head.size.x, hh = head.size.y, hd = head.size.z;
+    if (facialHair === 2) {
+      addParts(headGroup, [
+        { geo: GEO_CONE, mat: hairMat, pos: [0, -hh * 0.52, hd * 0.34], scale: [0.11, hh * 0.55, 0.09], rot: [Math.PI + 0.15, 0, 0] },
+        { geo: GEO_BOX, mat: hairMat, pos: [0, -hh * 0.26, hd * 0.46], scale: [hw * 0.42, 0.035, 0.03] }
+      ]);
+    } else {
+      const len = facialHair === 3 ? hh * 1.05 : hh * 0.72;
+      addParts(headGroup, [
+        { geo: GEO_CONE, mat: hairMat, pos: [0, -hh * 0.34 - len * 0.32, hd * 0.26], scale: [hw * 0.82, len, hd * 0.62], rot: [Math.PI + 0.1, 0, 0] },
+        { geo: GEO_BOX, mat: hairMat, pos: [0, -hh * 0.24, hd * 0.47], scale: [hw * 0.55, 0.045, 0.035] }
+      ]);
+    }
+  }
+
+  // Chest-anchored group for pendant/scarf/brooch + cloak.
+  const chestWorld = new THREE.Vector3(0, baseH * 0.74, 0);
+  const chestGroup = alignedBoneGroup(chestBone, modelRoot, chestWorld);
+
+  const accessory = Math.max(0, Math.min(7, Math.floor(appearance.accessory || 0)));
+  if (accessory > 0) {
+    buildAccessory(
+      accessory,
+      {
+        trim: trimMat,
+        silver: new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.24, metalness: 0.9 }),
+        dark: new THREE.MeshStandardMaterial({ color: '#14161f', roughness: 0.55, metalness: 0.1 }),
+        crimson: new THREE.MeshStandardMaterial({ color: '#9f1239', roughness: 0.6, metalness: 0.05 }),
+        cloak: cloakMat
+      },
+      head.size,
+      headGroup,
+      chestGroup,
+      baseH
+    );
+  }
+
+  // Procedural cloak when a cloak colour is explicitly chosen. (Without
+  // one, the armour preset still tints the model's cloth/leather parts.)
+  let cloakMesh: THREE.Object3D | undefined;
+  if (typeof appearance.cloakColor === 'string' && HEX_RE.test(appearance.cloakColor)) {
+    const cloakGroup = new THREE.Group();
+    const cape = new THREE.Mesh(new THREE.ConeGeometry(0.46, baseH * 0.62, 14, 1, true), cloakMat);
+    cape.scale.set(1, 1, 0.42);
+    cape.position.set(0, -baseH * 0.24, -0.21);
+    cape.rotation.x = 0.1;
+    cape.castShadow = true;
+    const mantle = new THREE.Mesh(GEO_TORUS, cloakMat);
+    mantle.scale.set(0.62, 0.5, 1.1);
+    mantle.rotation.x = Math.PI / 2;
+    mantle.position.set(0, baseH * 0.085, -0.03);
+    mantle.castShadow = true;
+    cloakGroup.add(cape, mantle);
+    chestGroup.add(cloakGroup);
+    cloakMesh = cloakGroup;
+  }
+
+  /* Animation ------------------------------------------------------ */
   const mixer = new THREE.AnimationMixer(modelRoot);
   const clips = assetManager.getRetargetedHumanClips(modelKey);
   const actions: Partial<Record<AnimState, THREE.AnimationAction>> = {};
@@ -223,13 +727,62 @@ export function createCharacterRig(appearance: CharacterAppearance): HumanoidRig
       transparent: true,
       opacity: 0,
       side: THREE.DoubleSide,
-      depthWrite: false
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
     })
   );
   slashArc.rotation.x = Math.PI / 2;
   slashArc.position.y = 1.15;
   slashArc.visible = false;
   root.add(slashArc);
+
+  const trailArc = new THREE.Mesh(
+    new THREE.RingGeometry(1.15, 2.15, 24, 1, -Math.PI * 0.4, Math.PI * 0.8),
+    new THREE.MeshBasicMaterial({
+      color: '#d9e7ff',
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    })
+  );
+  trailArc.rotation.x = Math.PI / 2;
+  trailArc.position.y = 1.2;
+  trailArc.visible = false;
+  root.add(trailArc);
+
+  const iframeShell = new THREE.Mesh(
+    new THREE.SphereGeometry(0.95, 20, 14),
+    new THREE.MeshBasicMaterial({
+      color: '#a5f3fc',
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      wireframe: true
+    })
+  );
+  iframeShell.position.y = 1.0;
+  iframeShell.scale.y = 1.25;
+  iframeShell.visible = false;
+  root.add(iframeShell);
+
+  const guardRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.72, 0.86, 28),
+    new THREE.MeshBasicMaterial({
+      color: '#fef08a',
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    })
+  );
+  guardRing.position.set(0, 1.15, 0.55);
+  guardRing.visible = false;
+  root.add(guardRing);
 
   return {
     root,
@@ -244,7 +797,15 @@ export function createCharacterRig(appearance: CharacterAppearance): HumanoidRig
     leftWeaponSlot,
     headSlot,
     bondBubble,
-    slashArc
+    slashArc,
+    trailArc,
+    iframeShell,
+    guardRing,
+    cloakMesh,
+    leanX: 0,
+    leanZ: 0,
+    animClock: 0,
+    baseModelScale: modelRoot.scale.clone()
   };
 }
 
@@ -286,8 +847,10 @@ export function equipRigGear(
       attachModelToBone(rig.rightWeaponSlot, 'wep_halberd', 2.05, forwardRot, wepOffset);
     } else if (weaponId === 'moonlit_blade') {
       attachModelToBone(rig.rightWeaponSlot, 'wep_moon_sword', 1.28, forwardRot, wepOffset);
+    } else if (weaponId === 'magic_staff') {
+      attachModelToBone(rig.rightWeaponSlot, 'wep_staff_gem', 1.55, forwardRot, wepOffset);
     } else if (weaponId === 'sunfire_staff') {
-      attachModelToBone(rig.rightWeaponSlot, 'wep_halberd', 1.65, forwardRot, wepOffset);
+      attachModelToBone(rig.rightWeaponSlot, 'wep_staff_sun', 1.65, forwardRot, wepOffset);
     } else {
       attachModelToBone(rig.rightWeaponSlot, 'wep_halberd', 1.55, forwardRot, wepOffset);
     }
@@ -312,8 +875,9 @@ export function equipRigGear(
       );
     }
 
-    const slashMat = rig.slashArc.material as THREE.MeshBasicMaterial;
-    slashMat.color.set(WEAPONS[weaponId].trailColor);
+    const trail = WEAPONS[weaponId].trailColor;
+    (rig.slashArc.material as THREE.MeshBasicMaterial).color.set(trail);
+    if (rig.trailArc) (rig.trailArc.material as THREE.MeshBasicMaterial).color.set(trail);
   }
 
   if (helmetChanged) {
@@ -336,48 +900,155 @@ export function equipRigWeapon(rig: HumanoidRig, weaponId: WeaponId) {
   equipRigGear(rig, weaponId, rig.currentShieldId || 'none', rig.currentHelmetId || 'none');
 }
 
+const ATTACK_STATES = new Set<AnimState>(['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special']);
+const LOCOMOTION_STATES = new Set<AnimState>(['walk', 'run', 'sprint', 'block']);
+// Ground speed each locomotion clip reads naturally at (m/s). Server
+// speeds: block 3.2, run 6.1, sprint 9.4 — clip rate scales from these
+// nominals so stride length tracks actual velocity (no ground sliding).
+const CLIP_NOMINAL_SPEED: Partial<Record<AnimState, number>> = {
+  walk: 2.4,
+  run: 5.4,
+  sprint: 7.6,
+  block: 2.6
+};
+
 export function updateHumanoidAnimation(
   rig: HumanoidRig,
   animState: AnimState,
   dt: number,
-  animTimer: number
+  animTimer: number,
+  opts: HumanoidAnimOptions = {}
 ) {
-  const nextState: AnimState = rig.actions[animState] ? animState : 'idle';
+  rig.animClock = (rig.animClock || 0) + dt;
+  const speed = typeof opts.speed === 'number' && Number.isFinite(opts.speed) ? Math.abs(opts.speed) : null;
+
+  // Pick the locomotion clip that matches actual speed: a slow strafe
+  // while blocking walks, a full run runs — even though the server only
+  // reports run/sprint/block. (Presentation only; server owns motion.)
+  let desired: AnimState = animState;
+  if (speed !== null && (animState === 'run' || animState === 'sprint' || animState === 'walk')) {
+    if (speed < 0.35) desired = 'idle';
+    else if (speed < 3.7 && rig.actions.walk) desired = 'walk';
+    else if (speed < 7.6) desired = 'run';
+    else desired = rig.actions.sprint ? 'sprint' : 'run';
+  }
+
+  const nextState: AnimState = rig.actions[desired] ? desired : 'idle';
   if (rig.currentAnim !== nextState) {
     const prevAction = rig.currentAnim ? rig.actions[rig.currentAnim] : undefined;
     const nextAction = rig.actions[nextState];
     if (nextAction) {
       nextAction.reset();
-      if (nextState === 'sprint') nextAction.setEffectiveTimeScale(1.25);
-      else if (nextState === 'attack1' || nextState === 'attack2' || nextState === 'attack3')
+      nextAction.setEffectiveWeight(1);
+      if (nextState === 'attack1' || nextState === 'attack2' || nextState === 'attack3')
         nextAction.setEffectiveTimeScale(1.65);
       else if (nextState === 'heavy' || nextState === 'charged' || nextState === 'special')
         nextAction.setEffectiveTimeScale(1.35);
       else if (nextState === 'dodge') nextAction.setEffectiveTimeScale(1.45);
+      else if (nextState === 'parry') nextAction.setEffectiveTimeScale(1.6);
+      else if (nextState === 'hit') nextAction.setEffectiveTimeScale(1.4);
       else nextAction.setEffectiveTimeScale(1.0);
 
       nextAction.play();
       if (prevAction && prevAction !== nextAction) {
-        prevAction.crossFadeTo(nextAction, 0.14, true);
+        const fade =
+          nextState === 'dodge' || nextState === 'hit' || nextState === 'parry'
+            ? 0.06
+            : ATTACK_STATES.has(nextState)
+            ? 0.09
+            : LOCOMOTION_STATES.has(nextState) || nextState === 'idle'
+            ? 0.18
+            : 0.13;
+        prevAction.crossFadeTo(nextAction, fade, true);
       }
       rig.currentAnim = nextState;
     }
   }
 
+  // Continuously match locomotion rate to measured velocity.
+  const current = rig.currentAnim ? rig.actions[rig.currentAnim] : undefined;
+  if (current && rig.currentAnim && LOCOMOTION_STATES.has(rig.currentAnim) && speed !== null) {
+    const nominal = CLIP_NOMINAL_SPEED[rig.currentAnim] || 5;
+    const target = THREE.MathUtils.clamp(speed / nominal, 0.45, 1.65);
+    const cur = current.getEffectiveTimeScale();
+    current.setEffectiveTimeScale(cur + (target - cur) * Math.min(1, dt * 10));
+  }
+
   rig.mixer.update(dt);
 
-  const isAttack =
-    animState === 'attack1' ||
-    animState === 'attack2' ||
-    animState === 'attack3' ||
-    animState === 'heavy' ||
-    animState === 'charged' ||
-    animState === 'special';
-  if (isAttack && animTimer > 0.05) {
+  /* Procedural lean / squash --------------------------------------- */
+  let leanF = opts.leanForward ?? 0;
+  let leanS = opts.leanSide ?? 0;
+  if (animState === 'sprint') leanF += 0.13;
+  else if (animState === 'run') leanF += 0.06;
+  else if (animState === 'dodge') leanF += 0.18;
+  else if (animState === 'hit') leanF -= 0.16 * Math.min(1, animTimer * 3);
+  else if (animState === 'block' || animState === 'parry') leanF += 0.05;
+  leanF = THREE.MathUtils.clamp(leanF, -0.28, 0.34);
+  leanS = THREE.MathUtils.clamp(leanS, -0.22, 0.22);
+  const leanRate = 1 - Math.exp(-dt * 9);
+  rig.leanX = (rig.leanX || 0) + (leanF - (rig.leanX || 0)) * leanRate;
+  rig.leanZ = (rig.leanZ || 0) + (leanS - (rig.leanZ || 0)) * leanRate;
+  rig.modelRoot.rotation.x = rig.leanX;
+  rig.modelRoot.rotation.z = -rig.leanZ; // +leanSide = toward character left
+
+  if (rig.baseModelScale) {
+    const crouch =
+      animState === 'block' ? 0.965 : animState === 'dodge' ? 0.94 : animState === 'charged' ? 0.97 : 1;
+    const sy = rig.baseModelScale.y * crouch;
+    rig.modelRoot.scale.y += (sy - rig.modelRoot.scale.y) * Math.min(1, dt * 12);
+  }
+
+  if (rig.cloakMesh) {
+    const sway = Math.sin(rig.animClock * 2.1) * 0.03 + Math.min(0.3, (speed || 0) * 0.028);
+    rig.cloakMesh.rotation.x = sway;
+    rig.cloakMesh.rotation.z = Math.sin(rig.animClock * 1.7) * 0.02 - (rig.leanZ || 0) * 0.5;
+  }
+
+  /* Weapon trails --------------------------------------------------- */
+  const isAttack = ATTACK_STATES.has(animState) || animState === 'cast';
+  if (isAttack && animTimer > 0.03) {
+    // Swing phase 0..1 estimated from the server anim timer.
+    const total = animState === 'heavy' || animState === 'charged' || animState === 'special' ? 0.68 : 0.42;
+    const phase = THREE.MathUtils.clamp(1 - animTimer / total, 0, 1);
+    const dir = animState === 'attack2' ? -1 : 1;
+    const big = animState === 'heavy' || animState === 'charged' || animState === 'special';
     rig.slashArc.visible = true;
-    rig.slashArc.rotation.z = (0.45 - animTimer) * 5.6;
-    (rig.slashArc.material as THREE.MeshBasicMaterial).opacity = Math.min(0.88, animTimer * 2.2);
+    rig.slashArc.rotation.z = dir * (phase - 0.5) * 4.6;
+    rig.slashArc.scale.setScalar(big ? 1.35 : 1);
+    (rig.slashArc.material as THREE.MeshBasicMaterial).opacity =
+      Math.sin(Math.min(1, phase * 1.15) * Math.PI) * 0.85;
+    if (rig.trailArc) {
+      rig.trailArc.visible = true;
+      rig.trailArc.rotation.z = dir * (Math.max(0, phase - 0.16) - 0.5) * 4.6;
+      rig.trailArc.scale.setScalar(big ? 1.3 : 0.96);
+      (rig.trailArc.material as THREE.MeshBasicMaterial).opacity =
+        Math.sin(Math.min(1, phase * 1.15) * Math.PI) * 0.4;
+    }
   } else {
     rig.slashArc.visible = false;
+    if (rig.trailArc) rig.trailArc.visible = false;
+  }
+
+  /* Guard / parry-window ring + i-frame shell ----------------------- */
+  if (rig.guardRing) {
+    const g = Math.max(
+      opts.guardFlash || 0,
+      animState === 'parry' ? Math.min(1, animTimer * 4) : 0
+    );
+    rig.guardRing.visible = g > 0.02;
+    if (rig.guardRing.visible) {
+      (rig.guardRing.material as THREE.MeshBasicMaterial).opacity = g * 0.75;
+      const s = 1 + (1 - g) * 0.45;
+      rig.guardRing.scale.setScalar(s);
+    }
+  }
+  if (rig.iframeShell) {
+    const s = opts.iframeStrength || 0;
+    rig.iframeShell.visible = s > 0.02;
+    if (rig.iframeShell.visible) {
+      (rig.iframeShell.material as THREE.MeshBasicMaterial).opacity = s * 0.4;
+      rig.iframeShell.rotation.y = rig.animClock * 3.2;
+    }
   }
 }

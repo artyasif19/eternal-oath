@@ -129,6 +129,35 @@ const TEXTURE_MANIFEST: Record<string, { url: string; srgb: boolean }> = {
 
 export type ModelKey = keyof typeof MODEL_MANIFEST;
 
+export interface AssetLoadFailure {
+  key: string;
+  url: string;
+  error: string;
+}
+
+const MODEL_TIMEOUT_MS = 25_000;
+const TEXTURE_TIMEOUT_MS = 15_000;
+const MAX_CONCURRENT_LOADS = 6;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`Timed out after ${ms}ms loading ${label}`)),
+      ms
+    );
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 class AssetManager {
   private gltfLoader = new GLTFLoader();
   private rgbeLoader = new RGBELoader();
@@ -138,91 +167,198 @@ class AssetManager {
   private retargetCache = new Map<string, Partial<Record<AnimState, THREE.AnimationClip>>>();
   private hdrTexture: THREE.DataTexture | null = null;
   private loadingPromise: Promise<void> | null = null;
+  private failures: AssetLoadFailure[] = [];
+  private progress = { loaded: 0, total: 0 };
+  private progressListeners = new Set<(loaded: number, total: number) => void>();
+  private placeholderWarned = new Set<string>();
 
+  /**
+   * Preload every manifest asset. Progress counts each asset exactly once
+   * (success, failure or timeout), is monotonic, starts at 0 and ends at
+   * total — a single failed/hung model can never stall the loading screen.
+   * Concurrent callers share one load and each still receives progress.
+   */
   public preloadAll(onProgress?: (loaded: number, total: number) => void): Promise<void> {
-    if (this.loadingPromise) return this.loadingPromise;
-
-    const entries = Object.entries(MODEL_MANIFEST);
-    const texEntries = Object.entries(TEXTURE_MANIFEST);
-    const total = entries.length + texEntries.length + 1;
-    let done = 0;
-
-    const tick = () => {
-      done += 1;
-      onProgress?.(done, total);
-    };
-
-    const tasks: Promise<void>[] = entries.map(async ([key, url]) => {
-      try {
-        const gltf = await new Promise<GLTF>((res, rej) =>
-          this.gltfLoader.load(url, res, undefined, rej)
-        );
-        gltf.scene.updateMatrixWorld(true);
-        const box = new THREE.Box3().setFromObject(gltf.scene);
-        const rawSize = new THREE.Vector3();
-        box.getSize(rawSize);
-        if (!Number.isFinite(rawSize.y) || rawSize.y <= 0.001) {
-          rawSize.set(1, 1, 1);
-        }
-        this.cache.set(key, {
-          scene: gltf.scene,
-          animations: gltf.animations || [],
-          rawSize,
-          rawMinY: Number.isFinite(box.min.y) ? box.min.y : 0
-        });
-      } catch (err) {
-        console.error(`[AssetManager] Failed to load GLB "${key}" (${url}):`, err);
-      } finally {
-        tick();
-      }
-    });
-
-    for (const [key, cfg] of texEntries) {
-      tasks.push(
-        new Promise<void>((res) => {
-          this.texLoader.load(
-            cfg.url,
-            (tex) => {
-              tex.wrapS = THREE.RepeatWrapping;
-              tex.wrapT = THREE.RepeatWrapping;
-              if (cfg.srgb) tex.colorSpace = THREE.SRGBColorSpace;
-              this.texCache.set(key, tex);
-              tick();
-              res();
-            },
-            undefined,
-            (err) => {
-              console.warn(`[AssetManager] Texture warning "${key}":`, err);
-              tick();
-              res();
-            }
-          );
-        })
-      );
+    if (onProgress) {
+      this.progressListeners.add(onProgress);
+      // Replay current progress so late subscribers are never behind.
+      onProgress(this.progress.loaded, Math.max(this.progress.total, this.progress.loaded));
+    }
+    if (this.loadingPromise) {
+      return this.loadingPromise.finally(() => {
+        if (onProgress) this.progressListeners.delete(onProgress);
+      });
     }
 
-    tasks.push(
-      new Promise<void>((res) => {
-        this.rgbeLoader.load(
-          '/models/hdri/sky.hdr',
-          (tex) => {
-            tex.mapping = THREE.EquirectangularReflectionMapping;
-            this.hdrTexture = tex;
-            tick();
-            res();
-          },
-          undefined,
-          (err) => {
-            console.warn('[AssetManager] HDRI load warning:', err);
-            tick();
-            res();
-          }
-        );
-      })
-    );
+    const modelEntries = Object.entries(MODEL_MANIFEST);
+    const texEntries = Object.entries(TEXTURE_MANIFEST);
+    const total = modelEntries.length + texEntries.length + 1; // + HDRI
+    this.progress = { loaded: 0, total };
+    this.failures = [];
+    this.emitProgress();
 
-    this.loadingPromise = Promise.all(tasks).then(() => {});
-    return this.loadingPromise;
+    const tick = () => {
+      this.progress.loaded = Math.min(total, this.progress.loaded + 1);
+      this.emitProgress();
+    };
+
+    const loadModel = async (key: string, url: string): Promise<void> => {
+      // One retry: transient network blips shouldn't cost a model, while a
+      // genuine 404 fails fast twice and is recorded.
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const gltf = await withTimeout(
+            new Promise<GLTF>((res, rej) => this.gltfLoader.load(url, res, undefined, rej)),
+            MODEL_TIMEOUT_MS,
+            key
+          );
+          gltf.scene.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(gltf.scene);
+          const rawSize = new THREE.Vector3();
+          box.getSize(rawSize);
+          if (!Number.isFinite(rawSize.y) || rawSize.y <= 0.001) {
+            rawSize.set(1, 1, 1);
+          }
+          this.cache.set(key, {
+            scene: gltf.scene,
+            animations: gltf.animations || [],
+            rawSize,
+            rawMinY: Number.isFinite(box.min.y) ? box.min.y : 0
+          });
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      this.recordFailure(key, url, lastErr);
+    };
+
+    const loadTexture = async (key: string, cfg: { url: string; srgb: boolean }): Promise<void> => {
+      try {
+        const tex = await withTimeout(
+          new Promise<THREE.Texture>((res, rej) => this.texLoader.load(cfg.url, res, undefined, rej)),
+          TEXTURE_TIMEOUT_MS,
+          key
+        );
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        if (cfg.srgb) tex.colorSpace = THREE.SRGBColorSpace;
+        this.texCache.set(key, tex);
+      } catch (err) {
+        this.recordFailure(key, cfg.url, err);
+      }
+    };
+
+    const loadHdri = async (): Promise<void> => {
+      try {
+        const tex = await withTimeout(
+          new Promise<THREE.DataTexture>((res, rej) =>
+            this.rgbeLoader.load('/models/hdri/sky.hdr', res, undefined, rej)
+          ),
+          TEXTURE_TIMEOUT_MS,
+          'hdri'
+        );
+        tex.mapping = THREE.EquirectangularReflectionMapping;
+        this.hdrTexture = tex;
+      } catch (err) {
+        this.recordFailure('hdri', '/models/hdri/sky.hdr', err);
+      }
+    };
+
+    // Bounded-concurrency pool: 70 simultaneous GLB fetches saturate mobile
+    // connections and make progress lumpy; 6 at a time is steadier.
+    const jobs: (() => Promise<void>)[] = [
+      ...modelEntries.map(([key, url]) => async () => {
+        try {
+          await loadModel(key, url);
+        } finally {
+          tick();
+        }
+      }),
+      ...texEntries.map(([key, cfg]) => async () => {
+        try {
+          await loadTexture(key, cfg);
+        } finally {
+          tick();
+        }
+      }),
+      async () => {
+        try {
+          await loadHdri();
+        } finally {
+          tick();
+        }
+      }
+    ];
+
+    const runPool = async (): Promise<void> => {
+      let next = 0;
+      const workers = Array.from(
+        { length: Math.min(MAX_CONCURRENT_LOADS, jobs.length) },
+        async () => {
+          while (next < jobs.length) {
+            const job = jobs[next];
+            next += 1;
+            await job();
+          }
+        }
+      );
+      await Promise.all(workers);
+      // Belt and braces: progress must end exactly at total.
+      this.progress.loaded = total;
+      this.emitProgress();
+      if (this.failures.length > 0) {
+        console.warn(
+          `[AssetManager] ${this.failures.length} asset(s) failed to load; placeholders/fallbacks will be used:`,
+          this.failures.map((f) => f.key).join(', ')
+        );
+      }
+    };
+
+    this.loadingPromise = runPool();
+    return this.loadingPromise.finally(() => {
+      if (onProgress) this.progressListeners.delete(onProgress);
+    });
+  }
+
+  private emitProgress() {
+    for (const listener of this.progressListeners) {
+      try {
+        listener(this.progress.loaded, this.progress.total);
+      } catch {
+        /* a broken progress UI must not break loading */
+      }
+    }
+  }
+
+  private recordFailure(key: string, url: string, err: unknown) {
+    this.failures.push({
+      key,
+      url,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+
+  /** Assets that failed/timed out during the last preload (may be empty). */
+  public getFailures(): AssetLoadFailure[] {
+    return [...this.failures];
+  }
+
+  public hasAsset(key: string): boolean {
+    return this.cache.has(key);
+  }
+
+  public getProgress(): { loaded: number; total: number } {
+    return { ...this.progress };
+  }
+
+  public getCacheStats(): { models: number; textures: number; failures: number } {
+    return {
+      models: this.cache.size,
+      textures: this.texCache.size,
+      failures: this.failures.length
+    };
   }
 
   public getHDRI(): THREE.DataTexture | null {
@@ -237,10 +373,29 @@ class AssetManager {
     return this.cache.get(key);
   }
 
+  /**
+   * Clone a cached model. A missing/failed asset yields a visible
+   * placeholder instead of throwing, so one bad model never hangs or
+   * crashes world building; the failure is in getFailures().
+   */
   public spawnClone(key: string, targetHeight?: number): THREE.Group {
     const asset = this.cache.get(key);
     if (!asset) {
-      throw new Error(`[AssetManager] Missing required GLB asset: ${key}`);
+      if (!this.placeholderWarned.has(key)) {
+        this.placeholderWarned.add(key);
+        console.warn(`[AssetManager] Missing GLB asset "${key}" — using placeholder.`);
+      }
+      const group = new THREE.Group();
+      const h = targetHeight && targetHeight > 0 ? targetHeight : 1;
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(h * 0.45, h, h * 0.45),
+        new THREE.MeshStandardMaterial({ color: 0x8a6d2f, roughness: 0.85 })
+      );
+      mesh.position.y = h / 2;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      group.add(mesh);
+      return group;
     }
     const clone = SkeletonUtils.clone(asset.scene) as THREE.Group;
     clone.traverse((obj) => {
@@ -260,7 +415,68 @@ class AssetManager {
     return clone;
   }
 
+  /**
+   * Detach a spawned clone from its parent. Geometries/materials are shared
+   * with the cache, so they are deliberately NOT disposed here.
+   */
+  public releaseClone(root: THREE.Object3D): void {
+    root.parent?.remove(root);
+  }
+
+  /**
+   * Dispose one cached model/texture and evict it. Only call when no live
+   * clones of it remain in the scene (clones share geometry/materials).
+   */
+  public disposeAsset(key: string): void {
+    const asset = this.cache.get(key);
+    if (asset) {
+      asset.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh) {
+          mesh.geometry?.dispose();
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of mats) {
+            for (const value of Object.values(mat as unknown as Record<string, unknown>)) {
+              if (value instanceof THREE.Texture) value.dispose();
+            }
+            mat?.dispose();
+          }
+        }
+      });
+      this.cache.delete(key);
+      this.retargetCache.delete(key);
+    }
+    const tex = this.texCache.get(key);
+    if (tex) {
+      tex.dispose();
+      this.texCache.delete(key);
+    }
+  }
+
+  /** Dispose everything and reset, so preloadAll() can run again cleanly. */
+  public disposeAll(): void {
+    for (const key of [...this.cache.keys()]) this.disposeAsset(key);
+    for (const key of [...this.texCache.keys()]) this.disposeAsset(key);
+    this.hdrTexture?.dispose();
+    this.hdrTexture = null;
+    this.retargetCache.clear();
+    this.failures = [];
+    this.placeholderWarned.clear();
+    this.progress = { loaded: 0, total: 0 };
+    this.loadingPromise = null;
+  }
+
   public getRetargetedHumanClips(modelKey: string): Partial<Record<AnimState, THREE.AnimationClip>> {
+    try {
+      return this.computeRetargetedHumanClips(modelKey);
+    } catch (err) {
+      // A rig that fails retargeting degrades to bind-pose, never a crash.
+      console.warn(`[AssetManager] Animation retarget failed for "${modelKey}":`, err);
+      return {};
+    }
+  }
+
+  private computeRetargetedHumanClips(modelKey: string): Partial<Record<AnimState, THREE.AnimationClip>> {
     const cached = this.retargetCache.get(modelKey);
     if (cached) return cached;
 

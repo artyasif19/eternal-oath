@@ -26,3 +26,12 @@ All 3D models, animations, HDRIs, and PBR textures bundled in `public/models/` a
 | Potsdamer Platz 1K HDRI | Sky Reflections / IBL | Poly Haven (via Quaternius Showcase) | CC0 1.0 | `public/models/hdri/sky.hdr` | N/A | 1K Equirectangular HDR |
 | Aerial Grass & Rock 1K PBR | Terrain Albedo/Normal/Roughness | Poly Haven (`aerial_grass_rock`) | CC0 1.0 | `public/textures/grass_*_1k.jpg` | N/A | 1K Diff/Nor/Rough |
 | Cobblestone Floor 04 1K PBR | Road & Village Stone PBR | Poly Haven (`cobblestone_floor_04`) | CC0 1.0 | `public/textures/cobble_*_1k.jpg` | N/A | 1K Diff/Nor/Rough |
+
+## Transformation v2 note (2026-12-28)
+
+No new third-party assets were added in the premium-v2 transformation. All new
+visuals are code-generated from the bundled CC0/MIT assets above: material tint
+passes, instanced dressing, procedural hair/accessory/cloak attachments,
+particles, sky/water shaders and procedural WebAudio. Licences above remain the
+complete list. Realistic character models, modelled hairstyles, KTX2/Draco
+compression and a recorded soundtrack remain future licensed-asset work.

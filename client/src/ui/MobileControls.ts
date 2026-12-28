@@ -1,5 +1,6 @@
 import { GameEngine } from '../game/GameEngine';
 import { soundEngine } from '../audio/soundEngine';
+import { EO_SETTINGS_EVENT, EoSettings, loadEoSettings } from './CharacterCreator';
 
 export class MobileControlsUI {
   private root: HTMLElement;
@@ -9,6 +10,12 @@ export class MobileControlsUI {
   private camLastX = 0;
   private camLastY = 0;
   private sprintActive = false;
+  private joyX = 0;
+  private joyY = 0;
+  private touchSensitivity = loadEoSettings().touchSensitivity;
+  private onSettingsChanged = (e: Event) => {
+    this.touchSensitivity = (e as CustomEvent<EoSettings>).detail.touchSensitivity;
+  };
 
   constructor(hudRoot: HTMLElement, engine: GameEngine) {
     this.engine = engine;
@@ -17,6 +24,15 @@ export class MobileControlsUI {
     hudRoot.appendChild(this.root);
     this.render();
     this.bindEvents();
+    window.addEventListener(EO_SETTINGS_EVENT, this.onSettingsChanged);
+    this.root.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  public dispose() {
+    window.removeEventListener(EO_SETTINGS_EVENT, this.onSettingsChanged);
+    this.engine.setMobileMove(0, 0, false);
+    this.engine.setMobileBlocking(false);
+    this.root.remove();
   }
 
   public setVisible(visible: boolean) {
@@ -30,7 +46,7 @@ export class MobileControlsUI {
 
       <!-- Left Virtual Thumbstick & Sprint -->
       <div class="mob-left-cluster">
-        <button id="mob-sprint" class="mob-pill-btn">SPRINT</button>
+        <button id="mob-sprint" class="mob-pill-btn" aria-label="Toggle sprint" aria-pressed="false">SPRINT</button>
         <div id="mob-joy-base" class="mob-joy-base">
           <div id="mob-joy-knob" class="mob-joy-knob"></div>
         </div>
@@ -39,20 +55,21 @@ export class MobileControlsUI {
       <!-- Right Action Buttons -->
       <div class="mob-right-cluster">
         <div class="mob-utility-row">
-          <button id="mob-lock" class="mob-mini-btn">LOCK</button>
-          <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);color:var(--gold-bright);">USE</button>
-          <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;">HEAL</button>
-          <button id="mob-inv" class="mob-mini-btn">GEAR</button>
-          <button id="mob-pause" class="mob-mini-btn">MENU</button>
+          <button id="mob-lock" class="mob-mini-btn" aria-label="Lock on target">LOCK</button>
+          <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);color:var(--gold-bright);" aria-label="Interact">USE</button>
+          <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;" aria-label="Use potion">HEAL</button>
+          <button id="mob-swap" class="mob-mini-btn" aria-label="Switch weapon">SWAP</button>
+          <button id="mob-inv" class="mob-mini-btn" aria-label="Open equipment">GEAR</button>
+          <button id="mob-pause" class="mob-mini-btn" aria-label="Pause menu">MENU</button>
         </div>
 
         <div class="mob-combat-pad">
-          <button id="mob-bond" class="mob-action-btn mob-sm" style="border-color:var(--bond-violet);">BOND</button>
-          <button id="mob-special" class="mob-action-btn mob-sm" style="border-color:#60a5fa;">SPEC</button>
-          <button id="mob-block" class="mob-action-btn mob-sm">BLOCK</button>
-          <button id="mob-dodge" class="mob-action-btn mob-md">DODGE</button>
-          <button id="mob-heavy" class="mob-action-btn mob-md" style="border-color:#fb923c;">HEAVY</button>
-          <button id="mob-attack" class="mob-action-btn mob-lg" aria-label="Sword Attack">
+          <button id="mob-bond" class="mob-action-btn mob-sm" style="border-color:var(--bond-violet);" aria-label="Eternal Bond">BOND</button>
+          <button id="mob-special" class="mob-action-btn mob-sm" style="border-color:#60a5fa;" aria-label="Special ability">SPEC</button>
+          <button id="mob-block" class="mob-action-btn mob-sm" aria-label="Block (hold)">BLOCK</button>
+          <button id="mob-dodge" class="mob-action-btn mob-md" aria-label="Dodge">DODGE</button>
+          <button id="mob-heavy" class="mob-action-btn mob-md" style="border-color:#fb923c;" aria-label="Heavy attack">HEAVY</button>
+          <button id="mob-attack" class="mob-action-btn mob-lg" aria-label="Attack (hold for charged)">
             <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M14.5 17.5L3 6V3h3l11.5 11.5"/>
               <path d="M13 19l6-6"/>
@@ -83,7 +100,12 @@ export class MobileControlsUI {
         dy = (dy / dist) * maxR;
       }
       joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
-      this.engine.setMobileMove(dx / maxR, dy / maxR, this.sprintActive);
+      const nx = dx / maxR;
+      const ny = dy / maxR;
+      const dead = Math.hypot(nx, ny) < 0.14;
+      this.joyX = dead ? 0 : nx;
+      this.joyY = dead ? 0 : ny;
+      this.engine.setMobileMove(this.joyX, this.joyY, this.sprintActive);
     };
 
     joyBase.addEventListener('pointerdown', (e) => {
@@ -103,6 +125,8 @@ export class MobileControlsUI {
     const resetJoy = (e: PointerEvent) => {
       if (e.pointerId !== this.joyPointerId) return;
       this.joyPointerId = null;
+      this.joyX = 0;
+      this.joyY = 0;
       joyKnob.style.transform = 'translate(0px, 0px)';
       this.engine.setMobileMove(0, 0, this.sprintActive);
     };
@@ -127,7 +151,7 @@ export class MobileControlsUI {
       const dy = e.clientY - this.camLastY;
       this.camLastX = e.clientX;
       this.camLastY = e.clientY;
-      this.engine.addMobileCameraDelta(dx, dy);
+      this.engine.addMobileCameraDelta(dx * this.touchSensitivity, dy * this.touchSensitivity);
     });
     const resetCam = (e: PointerEvent) => {
       if (e.pointerId === this.camPointerId) this.camPointerId = null;
@@ -142,6 +166,8 @@ export class MobileControlsUI {
       e.stopPropagation();
       this.sprintActive = !this.sprintActive;
       sprintBtn.classList.toggle('active', this.sprintActive);
+      sprintBtn.setAttribute('aria-pressed', String(this.sprintActive));
+      this.engine.setMobileMove(this.joyX, this.joyY, this.sprintActive);
     });
 
     // Combat & Utility Buttons
@@ -160,9 +186,28 @@ export class MobileControlsUI {
       btn.addEventListener('pointercancel', clear);
     };
 
-    bindTap('#mob-attack', () => {
-      this.engine.triggerCombatAction('light_attack');
-      soundEngine.playSwing(false);
+    const attackBtn = this.root.querySelector<HTMLElement>('#mob-attack')!;
+    let attackDownAt = 0;
+    attackBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      soundEngine.unlock();
+      attackDownAt = performance.now();
+      attackBtn.classList.add('active');
+    });
+    const releaseAttack = () => {
+      if (!attackDownAt) return;
+      const held = performance.now() - attackDownAt;
+      attackDownAt = 0;
+      attackBtn.classList.remove('active');
+      const charged = held > 360;
+      this.engine.triggerCombatAction(charged ? 'charged_attack' : 'light_attack');
+      soundEngine.playSwing(charged);
+    };
+    attackBtn.addEventListener('pointerup', releaseAttack);
+    attackBtn.addEventListener('pointercancel', () => {
+      attackDownAt = 0;
+      attackBtn.classList.remove('active');
     });
     bindTap('#mob-heavy', () => {
       this.engine.triggerCombatAction('heavy_attack');
@@ -188,6 +233,9 @@ export class MobileControlsUI {
     bindTap('#mob-lock', () => {
       this.engine.toggleLockOnPublic();
     });
+    bindTap('#mob-swap', () => {
+      this.engine.triggerCombatAction('cycle_weapon');
+    });
     bindTap('#mob-inv', () => {
       this.engine.onMenuToggle?.('inventory');
     });
@@ -208,5 +256,6 @@ export class MobileControlsUI {
     };
     blockBtn.addEventListener('pointerup', endBlock);
     blockBtn.addEventListener('pointercancel', endBlock);
+    blockBtn.addEventListener('pointerleave', endBlock);
   }
 }
