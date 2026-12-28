@@ -318,6 +318,35 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     scalingStat: 'intelligence',
     trailColor: '#fbbf24',
     isRanged: true
+  },
+  // --- Sketchfab prototype weapons (CC BY models, ASSET_MANIFEST.md) ---
+  emberfang_dagger: {
+    id: 'emberfang_dagger', name: 'Emberfang Dagger', category: 'daggers', rarity: 'rare',
+    description: 'Blackened fang blade with a smouldering crimson core. Fast, vicious, silent.',
+    baseDamage: 30, heavyMultiplier: 1.8, chargedMultiplier: 2.4, staggerDamage: 18,
+    knockback: 1.4, range: 2.6, arcRadians: 1.7, lightStamina: 9, heavyStamina: 18,
+    attackDuration: 0.27, heavyDuration: 0.46, scalingStat: 'dexterity', trailColor: '#ef4444'
+  },
+  oathrune_sword: {
+    id: 'oathrune_sword', name: 'Oathrune Sword', category: 'sword', rarity: 'epic',
+    description: 'Ornate dark blade etched with glowing oath-runes that flare on every swing.',
+    baseDamage: 38, heavyMultiplier: 1.85, chargedMultiplier: 2.55, staggerDamage: 30,
+    knockback: 3.0, range: 3.4, arcRadians: 1.95, lightStamina: 13, heavyStamina: 25,
+    attackDuration: 0.4, heavyDuration: 0.62, scalingStat: 'strength', trailColor: '#38bdf8'
+  },
+  morning_star: {
+    id: 'morning_star', name: 'Morning Star', category: 'axe', rarity: 'rare',
+    description: 'Spiked iron ball on a heavy chain. Slow to swing, ruinous on impact.',
+    baseDamage: 43, heavyMultiplier: 1.95, chargedMultiplier: 2.6, staggerDamage: 50,
+    knockback: 4.6, range: 3.2, arcRadians: 2.1, lightStamina: 20, heavyStamina: 34,
+    attackDuration: 0.58, heavyDuration: 0.85, scalingStat: 'strength', trailColor: '#f59e0b'
+  },
+  miracle_blade: {
+    id: 'miracle_blade', name: 'Miracle Blade', category: 'sword', rarity: 'legendary',
+    description: 'A slender relic blade of impossible craftsmanship, said to remember every oath.',
+    baseDamage: 48, heavyMultiplier: 1.95, chargedMultiplier: 2.7, staggerDamage: 36,
+    knockback: 3.4, range: 3.6, arcRadians: 2.0, lightStamina: 13, heavyStamina: 24,
+    attackDuration: 0.38, heavyDuration: 0.58, scalingStat: 'dexterity', trailColor: '#e7c873'
   }
 };
 
@@ -459,7 +488,8 @@ export const HELMETS: Record<HelmetId, { id: HelmetId; name: string; rarity: Loo
   none: { id: 'none', name: 'No Helmet (Show Face & Hair)', rarity: 'common', defense: 0 },
   iron_helm: { id: 'iron_helm', name: 'Vanguard Iron Helm', rarity: 'uncommon', defense: 6 },
   knight_helm: { id: 'knight_helm', name: 'Plumed Knight Visor', rarity: 'rare', defense: 10 },
-  royal_crown: { id: 'royal_crown', name: 'Crown of the Eternal Oath', rarity: 'legendary', defense: 14 }
+  royal_crown: { id: 'royal_crown', name: 'Crown of the Eternal Oath', rarity: 'legendary', defense: 14 },
+  crusader_helm: { id: 'crusader_helm', name: 'Crusader Great Helm', rarity: 'epic', defense: 12 }
 };
 
 export const GLOVES: Record<GlovesId, { id: GlovesId; name: string; rarity: LootRarity; defense: number }> = {
@@ -475,7 +505,7 @@ export const BOOTS: Record<BootsId, { id: BootsId; name: string; rarity: LootRar
 };
 
 // Indices 0..4 are the original styles (saved appearances keep their look);
-// 5..11 were appended for the expanded character creator. Server clamps 0..11.
+// 5..11 expanded creator, 12..15 Sketchfab GLB styles. Server clamps 0..15.
 export const HAIR_STYLES = [
   'Noble Sweep',
   'Flowing Locks',
@@ -488,7 +518,12 @@ export const HAIR_STYLES = [
   'Wild Curls',
   'Braided Crown',
   'Ashen Undercut',
-  'Veiled Waves'
+  'Veiled Waves',
+  // 12..15: modelled Sketchfab styles (miccall, CC BY)
+  'Silken Bob',
+  'Hime Straight',
+  'Bun & Waves',
+  'Side-Swept Waves'
 ];
 
 // CharacterAppearance.accessory index (0 = none). Server clamps 0..7.

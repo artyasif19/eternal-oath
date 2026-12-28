@@ -16,7 +16,12 @@ export type WeaponId =
   | 'magic_staff'
   | 'moonlit_blade'
   | 'abyssal_halberd'
-  | 'sunfire_staff';
+  | 'sunfire_staff'
+  // Sketchfab prototype (CC BY, see ASSET_MANIFEST.md)
+  | 'emberfang_dagger'
+  | 'oathrune_sword'
+  | 'morning_star'
+  | 'miracle_blade';
 
 export type ShieldId =
   | 'none'
@@ -29,7 +34,8 @@ export type HelmetId =
   | 'none'
   | 'iron_helm'
   | 'knight_helm'
-  | 'royal_crown';
+  | 'royal_crown'
+  | 'crusader_helm';
 
 export type ArmorId =
   | 'oathkeeper'
@@ -114,7 +120,7 @@ export interface Vec3 {
 export interface CharacterAppearance {
   gender: Gender;
   name: string;
-  hairStyle: number; // 0..11
+  hairStyle: number; // 0..15 (12-15 = Sketchfab GLB styles)
   hairColor: string;
   skinTone: string;
   facePreset: number; // 0..3

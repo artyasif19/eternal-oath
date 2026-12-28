@@ -35,3 +35,21 @@ passes, instanced dressing, procedural hair/accessory/cloak attachments,
 particles, sky/water shaders and procedural WebAudio. Licences above remain the
 complete list. Realistic character models, modelled hairstyles, KTX2/Draco
 compression and a recorded soundtrack remain future licensed-asset work.
+
+## Sketchfab prototype additions (2026-12-28, branch `prototype/sketchfab-assets`)
+
+Downloaded by Asif from Sketchfab (logged-in free downloads), optimised for
+web (textures capped 512–1024 JPEG, axes normalised to +Y/grip origin,
+Sword of Miracle decimated 26,068 → 9,147 tris, female-hair pack split).
+All CC BY 4.0 — attribution also shown in in-game Credits.
+
+| Asset | Use | Author (Sketchfab) | Licence | File | Source |
+|---|---|---|---|---|---|
+| Stylized dagger | Emberfang Dagger weapon | Agata Wilczek | CC BY 4.0 | `public/models/sketchfab/emberfang_dagger.glb` | https://sketchfab.com/3d-models/stylized-dagger-f051afb0125f419fa4a4108adb7f4f53 |
+| Stylized Sword | Oathrune Sword weapon | Agata Wilczek | CC BY 4.0 | `public/models/sketchfab/oathrune_sword.glb` | https://sketchfab.com/3d-models/stylized-sword-28897cc3c47a452ebd5624c758b6dce4 |
+| The Morning Star (Stylized Flail) | Morning Star weapon | Moon Cube Studios | CC BY 4.0 | `public/models/sketchfab/morning_star.glb` | https://sketchfab.com/3d-models/the-morning-star-stylized-flail-5162a24129f74cc99747fd08ca910db0 |
+| Sword of Miracle Free | Miracle Blade weapon | Art_workshop | CC BY 4.0 | `public/models/sketchfab/miracle_blade.glb` | https://sketchfab.com/3d-models/sword-of-miracle-free-a163029fb3d74626bbb1711bd8840c46 |
+| Fantasy Helmet Low Poly | Crusader Great Helm | badbanshee | CC BY 4.0 | `public/models/sketchfab/crusader_helm.glb` | https://sketchfab.com/3d-models/fantasy-helmet-low-poly-ecc1611f5087463995e20b36e58d4e01 |
+| Stylized Tomb | Graveyard/ruins tombs (instanced) | Wah Marco | CC BY 4.0 | `public/models/sketchfab/stylized_tomb.glb` | https://sketchfab.com/3d-models/stylized-tomb-c5de58f39dee4e3fb5e8896b3a2f80c6 |
+| Female hairs (4 of 8 styles split out) | Hairstyles 12–15 | miccall | CC BY 4.0 | `public/models/sketchfab/hair_*.glb` | https://sketchfab.com/3d-models/female-hairs-0a391b6508a241f4b0b399f403ee4602 |
+| Medieval Castle | PENDING — downloaded on Asif's PC (`E:\GameASSest\medieval_castle.glb`, 38.8MB), transfer to build VM timed out; not integrated | Uğur Yakışık | CC BY 4.0 | — | https://sketchfab.com/3d-models/medieval-castle-2964776c3847493ba908fd192e071ca3 |

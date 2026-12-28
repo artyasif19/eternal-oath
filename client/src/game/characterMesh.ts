@@ -117,7 +117,7 @@ function applyAppearanceToMaterials(model: THREE.Object3D, appearance: ExtendedA
   const eyeHex =
     appearance.eyeColor ||
     (appearance.facePreset === 2 ? '#67e8f9' : appearance.facePreset === 3 ? '#fbbf24' : '#38bdf8');
-  const hairStyle = Math.max(0, Math.min(11, Math.floor(appearance.hairStyle || 0)));
+  const hairStyle = Math.max(0, Math.min(15, Math.floor(appearance.hairStyle || 0)));
 
   const clonedMats = new Map<string, THREE.Material>();
 
@@ -161,6 +161,9 @@ function applyAppearanceToMaterials(model: THREE.Object3D, appearance: ExtendedA
         m.color.copy(hairCol);
         // Shaved Sides: blend the cap toward skin so it reads as stubble.
         if (hairStyle === 7) m.color.lerp(skinCol, 0.5);
+        // Modelled GLB hair (12-15) has a brown texture tinted toward the
+        // chosen colour; match the base cap to it so no dark halo shows.
+        if (hairStyle >= 12) m.color.lerp(new THREE.Color('#7a4a38'), 0.65);
         m.roughness = hairStyle === 7 ? 0.95 : 0.68;
         m.metalness = 0;
       } else if (cat === 'eye') {
@@ -609,8 +612,32 @@ export function createCharacterRig(appearanceIn: CharacterAppearance): HumanoidR
 
   const head = measureHead(modelRoot, baseH);
   const headGroup = alignedBoneGroup(headBone, modelRoot, head.center);
-  const hairStyle = Math.max(0, Math.min(11, Math.floor(appearance.hairStyle || 0)));
-  addParts(headGroup, buildHairStyle(hairStyle, hairMat, trimMat, head.size));
+  const hairStyle = Math.max(0, Math.min(15, Math.floor(appearance.hairStyle || 0)));
+  if (hairStyle >= 12) {
+    // Modelled Sketchfab hairstyles (miccall, CC BY), normalised with head
+    // centre at origin, face +Z, metres. Scale to measured head width and
+    // tint the brown texture toward the chosen hair colour.
+    const hairKeys: ModelKey[] = ['sf_hair_bob', 'sf_hair_hime', 'sf_hair_bun', 'sf_hair_waves'];
+    const hairClone = assetManager.spawnClone(hairKeys[hairStyle - 12]);
+    const tint = new THREE.Color(safeColor(appearance.hairColor, '#18181f'))
+      .lerp(new THREE.Color('#ffffff'), 0.45);
+    hairClone.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        const m = (mesh.material as THREE.MeshStandardMaterial).clone();
+        m.color.copy(tint);
+        m.roughness = 0.62;
+        mesh.material = m;
+        mesh.castShadow = true;
+      }
+    });
+    const hs = (head.size.x / 0.21) * 1.06;
+    hairClone.scale.setScalar(hs);
+    hairClone.position.set(0, head.size.y * 0.04, -0.012);
+    headGroup.add(hairClone);
+  } else {
+    addParts(headGroup, buildHairStyle(hairStyle, hairMat, trimMat, head.size));
+  }
 
   // Facial hair overlay (male): 1 noble beard, 2 goatee, 3 full beard.
   const facialHair = appearance.gender === 'male' ? Math.floor(appearance.facialHair || 0) : 0;
@@ -851,6 +878,14 @@ export function equipRigGear(
       attachModelToBone(rig.rightWeaponSlot, 'wep_staff_gem', 1.55, forwardRot, wepOffset);
     } else if (weaponId === 'sunfire_staff') {
       attachModelToBone(rig.rightWeaponSlot, 'wep_staff_sun', 1.65, forwardRot, wepOffset);
+    } else if (weaponId === 'emberfang_dagger') {
+      attachModelToBone(rig.rightWeaponSlot, 'sf_dagger', 0.62, forwardRot, wepOffset);
+    } else if (weaponId === 'oathrune_sword') {
+      attachModelToBone(rig.rightWeaponSlot, 'sf_sword', 1.25, forwardRot, wepOffset);
+    } else if (weaponId === 'morning_star') {
+      attachModelToBone(rig.rightWeaponSlot, 'sf_flail', 1.0, forwardRot, wepOffset);
+    } else if (weaponId === 'miracle_blade') {
+      attachModelToBone(rig.rightWeaponSlot, 'sf_miracle', 1.35, forwardRot, wepOffset);
     } else {
       attachModelToBone(rig.rightWeaponSlot, 'wep_halberd', 1.55, forwardRot, wepOffset);
     }
@@ -889,6 +924,8 @@ export function equipRigGear(
       attachModelToBone(rig.headSlot, 'wep_helmet_1', 0.36, new THREE.Euler(0, 0, 0), new THREE.Vector3(0, 0.14, 0));
     } else if (helmetId === 'knight_helm') {
       attachModelToBone(rig.headSlot, 'wep_helmet_2', 0.42, new THREE.Euler(0, 0, 0), new THREE.Vector3(0, 0.15, 0));
+    } else if (helmetId === 'crusader_helm') {
+      attachModelToBone(rig.headSlot, 'sf_helm', 0.40, new THREE.Euler(0, 0, 0), new THREE.Vector3(0, 0.13, 0));
     } else if (helmetId === 'royal_crown') {
       attachModelToBone(rig.headSlot, 'prop_crown', 0.18, new THREE.Euler(0, 0, 0), new THREE.Vector3(0, 0.28, 0));
     }

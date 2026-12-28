@@ -144,7 +144,7 @@ export function sanitizeAppearance(raw: unknown): CharacterAppearance {
   const appearance: CharacterAppearance = {
     gender: a.gender === 'female' ? ('female' as Gender) : 'male',
     name: sanitizeName(a.name),
-    hairStyle: clampInt(a.hairStyle, 0, 11, 0),
+    hairStyle: clampInt(a.hairStyle, 0, 15, 0),
     hairColor: sanitizeHexColor(a.hairColor, '#18181f'),
     skinTone: sanitizeHexColor(a.skinTone, '#e2b698'),
     facePreset: clampInt(a.facePreset, 0, 3, 0),
@@ -541,7 +541,7 @@ export class GameRoom {
       equippedBoots: 'traveler_boots',
       unlockedWeapons,
       unlockedShields,
-      unlockedHelmets: ['none', 'iron_helm'],
+      unlockedHelmets: ['none', 'iron_helm', 'crusader_helm'], // prototype: Sketchfab helm available to test
       unlockedArmors,
       unlockedGloves: ['leather_gloves'],
       unlockedBoots: ['traveler_boots'],

@@ -424,7 +424,11 @@ const PREVIEW_WEAPONS: WeaponId[] = [
   'spear',
   'twin_daggers',
   'war_axe',
-  'magic_staff'
+  'magic_staff',
+  'emberfang_dagger',
+  'oathrune_sword',
+  'morning_star',
+  'miracle_blade'
 ];
 
 const PREVIEW_SHIELDS: ShieldId[] = [
@@ -885,6 +889,14 @@ export class CharacterCreatorUI {
               two players to explore, fight and fall together across PC and mobile.</p>
            <p>Built with Three.js and Socket.IO. Heroes, creatures and props use stylised CC0
               low-poly models, recoloured and dressed per character.</p>
+           <p>Additional models via Sketchfab, licensed CC BY 4.0:
+              Emberfang Dagger &amp; Oathrune Sword by <strong>Agata Wilczek</strong>;
+              Morning Star by <strong>Moon Cube Studios</strong>;
+              Miracle Blade by <strong>Art_workshop</strong>;
+              Crusader Great Helm by <strong>badbanshee</strong>;
+              tombstones by <strong>Wah Marco</strong>;
+              modelled hairstyles by <strong>miccall</strong>.
+              Full attributions and source links are in ASSET_MANIFEST.md.</p>
            <div class="class-box">
              <strong class="gold-text">Controls</strong><br/>
              <b>WASD</b> Move · <b>Mouse</b> Camera · <b>Shift</b> Sprint · <b>Space</b> Dodge<br/>

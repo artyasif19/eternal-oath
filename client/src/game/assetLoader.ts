@@ -51,6 +51,18 @@ const MODEL_MANIFEST: Record<string, string> = {
   wep_staff_gem: '/models/weapons/staff_book.glb',
   wep_staff_sun: '/models/weapons/staff_sun.glb',
 
+  // Sketchfab prototype (CC BY — optimised, see ASSET_MANIFEST.md)
+  sf_dagger: '/models/sketchfab/emberfang_dagger.glb',
+  sf_sword: '/models/sketchfab/oathrune_sword.glb',
+  sf_flail: '/models/sketchfab/morning_star.glb',
+  sf_miracle: '/models/sketchfab/miracle_blade.glb',
+  sf_helm: '/models/sketchfab/crusader_helm.glb',
+  sf_tomb: '/models/sketchfab/stylized_tomb.glb',
+  sf_hair_bob: '/models/sketchfab/hair_bob.glb',
+  sf_hair_hime: '/models/sketchfab/hair_hime.glb',
+  sf_hair_bun: '/models/sketchfab/hair_bun_waves.glb',
+  sf_hair_waves: '/models/sketchfab/hair_side_waves.glb',
+
   // Nature & Landscape
   env_tree_1: '/models/env/tree_1.glb',
   env_tree_2: '/models/env/tree_2.glb',

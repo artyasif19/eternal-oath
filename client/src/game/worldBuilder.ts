@@ -814,13 +814,47 @@ export function buildFantasyWorld(
   addGlow(-134, getTerrainHeight(-134, -120) + 2.4, -120, 2.6, '#c0392b');
   addGlow(-166, getTerrainHeight(-166, -120) + 2.4, -120, 2.6, '#c0392b');
 
-  // Graveyard Gravestones, Skulls & Dead Trees
+  // Graveyard Gravestones, Skulls & Dead Trees. Sketchfab tombs (Wah Marco,
+  // CC BY) are drawn as one InstancedMesh; CC0 gravestones fill the rest.
+  const tombSpots: Array<{ x: number; z: number; yaw: number; tilt: number; h: number }> = [];
   for (let i = 0; i < 14; i++) {
     const gx = 22 + (i % 4) * 5.2 + seeded(i) * 1.1;
     const gz = -52 - Math.floor(i / 4) * 5.6 + seeded(i + 30) * 1.0;
-    const gs = placeModel(scene, 'prop_gravestone', gx, gz, 1.8, (seeded(i + 10) - 0.5) * 0.5);
-    gs.rotation.z = (seeded(i + 20) - 0.5) * 0.18;
+    if (i % 2 === 0) {
+      tombSpots.push({ x: gx, z: gz, yaw: (seeded(i + 10) - 0.5) * 0.5, tilt: (seeded(i + 20) - 0.5) * 0.1, h: 1.7 + seeded(i + 40) * 0.35 });
+    } else {
+      const gs = placeModel(scene, 'prop_gravestone', gx, gz, 1.8, (seeded(i + 10) - 0.5) * 0.5);
+      gs.rotation.z = (seeded(i + 20) - 0.5) * 0.18;
+    }
     if (i % 3 === 0) placeModel(scene, 'prop_skull', gx + 0.6, gz + 0.7, 0.45, seeded(i));
+  }
+  // Sunken Ruins tomb dressing (outside arena radii / trap plates).
+  tombSpots.push(
+    { x: -70, z: -74, yaw: 0.4, tilt: 0.05, h: 1.9 },
+    { x: -72.5, z: -90, yaw: -0.3, tilt: -0.04, h: 1.7 },
+    { x: -118, z: -84, yaw: 1.2, tilt: 0.08, h: 2.0 }
+  );
+  {
+    const tombAsset = assetManager.getAsset('sf_tomb');
+    let tombMesh: THREE.Mesh | null = null;
+    tombAsset?.scene.traverse((o) => { if (!tombMesh && (o as THREE.Mesh).isMesh) tombMesh = o as THREE.Mesh; });
+    if (tombMesh && tombAsset) {
+      const src = tombMesh as THREE.Mesh;
+      src.updateWorldMatrix(true, false);
+      const geo = src.geometry.clone().applyMatrix4(src.matrixWorld);
+      const inst = new THREE.InstancedMesh(geo, src.material as THREE.Material, tombSpots.length);
+      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), v = new THREE.Vector3(), sc = new THREE.Vector3();
+      tombSpots.forEach((t, i) => {
+        const s = t.h / Math.max(0.1, tombAsset.rawSize.y);
+        e.set(0, t.yaw, t.tilt); q.setFromEuler(e);
+        v.set(t.x, getTerrainHeight(t.x, t.z) - 0.04, t.z);
+        sc.setScalar(s);
+        m4.compose(v, q, sc);
+        inst.setMatrixAt(i, m4);
+      });
+      inst.castShadow = true; inst.receiveShadow = true;
+      scene.add(inst);
+    }
   }
   placeModel(scene, 'env_dead_tree_1', 39, -54, 7.2, 0.8);
   placeModel(scene, 'env_dead_tree_2', 36, -74, 8.0, -1.2);
