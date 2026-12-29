@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import * as gameDataModule from '../../../shared/gameData';
 import {
   ACCESSORIES,
   ARMORS,
@@ -37,6 +38,8 @@ export type ExtendedAppearance = CharacterAppearance & {
   cloakColor?: string;
   outfitColor?: string;
   accessory?: number;
+  /** Gameplay v3 sigil id ('oath'|'knight'|'warrior'|'mage'|'assassin'|'dragon'). */
+  emblemId?: string;
 };
 
 const STORAGE_KEY = 'eternal_oath_character_v2';
@@ -317,6 +320,350 @@ export function bindSettingsPanel(container: HTMLElement, onChange?: (s: EoSetti
 }
 
 /* ------------------------------------------------------------------ */
+/* Gameplay v3 shared UI data (docs/GAMEPLAY_V3_CONTRACT.md)           */
+/*                                                                     */
+/* The server workstream owns the canonical DIFFICULTIES / SHOP_ITEMS / */
+/* QUICK_CHAT_KEYWORDS / EMBLEMS in shared/gameData.ts. They may not    */
+/* exist yet while workstreams run in parallel, so read them at runtime */
+/* when present and fall back to exact contract mirrors otherwise.     */
+/* ------------------------------------------------------------------ */
+
+export type DifficultyId = 'easy' | 'normal' | 'hard' | 'nightmare';
+
+export interface DifficultyUiDef {
+  id: DifficultyId;
+  name: string;
+  desc: string;
+  flasks: number;
+  rewardMult: number;
+}
+
+const DIFFICULTY_MIRROR: DifficultyUiDef[] = [
+  {
+    id: 'easy',
+    name: 'Easy',
+    desc: 'A gentler oath. Enemies hit softer, bosses are kinder, and you carry 6 flasks. Rewards ×0.8.',
+    flasks: 6,
+    rewardMult: 0.8
+  },
+  {
+    id: 'normal',
+    name: 'Normal',
+    desc: 'The intended journey for two souls. Balanced enemies and bosses, 5 flasks, full rewards.',
+    flasks: 5,
+    rewardMult: 1
+  },
+  {
+    id: 'hard',
+    name: 'Hard',
+    desc: 'The curse bites back: tougher, faster enemies and bosses, only 4 flasks. Rewards ×1.5.',
+    flasks: 4,
+    rewardMult: 1.5
+  },
+  {
+    id: 'nightmare',
+    name: 'Nightmare',
+    desc: 'For oath-bound veterans. Brutal bosses, 3 flasks, no mercy. Rewards ×2.2 — glory or ash.',
+    flasks: 3,
+    rewardMult: 2.2
+  }
+];
+
+function sharedExport<T>(name: string): T | undefined {
+  return (gameDataModule as unknown as Record<string, unknown>)[name] as T | undefined;
+}
+
+export const DIFFICULTIES_UI: DifficultyUiDef[] = (() => {
+  const shared = sharedExport<Record<string, Record<string, unknown>>>('DIFFICULTIES');
+  if (!shared) return DIFFICULTY_MIRROR;
+  return DIFFICULTY_MIRROR.map((mirror) => {
+    const s = shared[mirror.id];
+    if (!s) return mirror;
+    return {
+      id: mirror.id,
+      name: typeof s.name === 'string' ? s.name : mirror.name,
+      desc: typeof s.desc === 'string' ? s.desc : mirror.desc,
+      flasks: typeof s.flasks === 'number' ? s.flasks : mirror.flasks,
+      rewardMult: typeof s.rewardMult === 'number' ? s.rewardMult : mirror.rewardMult
+    };
+  });
+})();
+
+export function difficultyDef(id: string | undefined | null): DifficultyUiDef {
+  return DIFFICULTIES_UI.find((d) => d.id === id) || DIFFICULTIES_UI[1];
+}
+
+const DIFFICULTY_KEY = 'eo-difficulty';
+
+export function loadDifficulty(): DifficultyId {
+  try {
+    const raw = localStorage.getItem(DIFFICULTY_KEY);
+    if (raw === 'easy' || raw === 'normal' || raw === 'hard' || raw === 'nightmare') return raw;
+  } catch {
+    // ignore
+  }
+  return 'normal';
+}
+
+export function saveDifficulty(id: DifficultyId) {
+  try {
+    localStorage.setItem(DIFFICULTY_KEY, id);
+  } catch {
+    // ignore
+  }
+}
+
+/** Difficulty picker markup; bind with bindDifficultyPicker(). */
+export function difficultyPickerHTML(selected: DifficultyId, compact = false): string {
+  const def = difficultyDef(selected);
+  return `
+    <div class="difficulty-picker ${compact ? 'difficulty-compact' : ''}">
+      <div class="field-head">
+        <span class="field-label">Difficulty</span>
+        <span class="field-selected" data-difficulty-name>${def.name} · ${def.flasks} flasks</span>
+      </div>
+      <div class="btn-row difficulty-row" role="radiogroup" aria-label="Difficulty">
+        ${DIFFICULTIES_UI.map(
+          (d) => `<button type="button" role="radio" aria-checked="${d.id === selected}"
+            class="choice-btn difficulty-btn diff-${d.id} ${d.id === selected ? 'active' : ''}"
+            data-difficulty="${d.id}">${d.name}</button>`
+        ).join('')}
+      </div>
+      <p class="field-note difficulty-desc" data-difficulty-desc>${def.desc}</p>
+    </div>`;
+}
+
+export function bindDifficultyPicker(
+  scope: ParentNode,
+  onChange?: (id: DifficultyId) => void
+): void {
+  scope.querySelectorAll<HTMLElement>('[data-difficulty]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.difficulty as DifficultyId;
+      saveDifficulty(id);
+      const def = difficultyDef(id);
+      scope.querySelectorAll<HTMLElement>('[data-difficulty]').forEach((b) => {
+        const active = b.dataset.difficulty === id;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', String(active));
+      });
+      scope.querySelectorAll('[data-difficulty-name]').forEach((el) => {
+        el.textContent = `${def.name} · ${def.flasks} flasks`;
+      });
+      scope.querySelectorAll('[data-difficulty-desc]').forEach((el) => {
+        el.textContent = def.desc;
+      });
+      onChange?.(id);
+    });
+  });
+}
+
+export interface EmblemUiDef {
+  id: string;
+  name: string;
+  symbol: string;
+  color: string;
+  bg: string;
+}
+
+const EMBLEM_MIRROR: EmblemUiDef[] = [
+  { id: 'oath', name: 'Oath Diamond', symbol: '◆', color: '#f0d488', bg: '#3a2c12' },
+  { id: 'knight', name: 'Knight Shield', symbol: '♜', color: '#c3cad4', bg: '#232936' },
+  { id: 'warrior', name: 'Warrior Flame', symbol: '♞', color: '#fb923c', bg: '#3a2113' },
+  { id: 'mage', name: 'Mage Star', symbol: '✦', color: '#93c5fd', bg: '#1c2a4a' },
+  { id: 'assassin', name: 'Assassin Veil', symbol: '☾', color: '#c084fc', bg: '#2c1e3e' },
+  { id: 'dragon', name: 'Dragon Sigil', symbol: '♛', color: '#f87171', bg: '#3e1a1a' }
+];
+
+export const EMBLEMS_UI: EmblemUiDef[] = (() => {
+  const shared = sharedExport<Array<Record<string, unknown>>>('EMBLEMS');
+  if (!Array.isArray(shared) || shared.length === 0) return EMBLEM_MIRROR;
+  const byId = new Map(EMBLEM_MIRROR.map((e) => [e.id, e]));
+  const out: EmblemUiDef[] = [];
+  for (const s of shared) {
+    const id = typeof s.id === 'string' ? s.id : '';
+    if (!id) continue;
+    const mirror = byId.get(id);
+    const colors = Array.isArray(s.colors) ? (s.colors as unknown[]) : [];
+    out.push({
+      id,
+      name: typeof s.name === 'string' ? s.name : mirror?.name || id,
+      symbol: typeof s.symbol === 'string' ? s.symbol : mirror?.symbol || '◆',
+      color:
+        typeof s.primaryColor === 'string'
+          ? s.primaryColor
+          : typeof s.color === 'string'
+            ? s.color
+          : typeof colors[0] === 'string'
+            ? (colors[0] as string)
+            : mirror?.color || '#f0d488',
+      bg:
+        typeof s.secondaryColor === 'string'
+          ? s.secondaryColor
+          : typeof s.bg === 'string'
+            ? s.bg
+          : typeof colors[1] === 'string'
+            ? (colors[1] as string)
+            : mirror?.bg || '#232936'
+    });
+  }
+  return out.length ? out : EMBLEM_MIRROR;
+})();
+
+export function emblemDef(id: string | undefined | null): EmblemUiDef {
+  return EMBLEMS_UI.find((e) => e.id === id) || EMBLEMS_UI[0];
+}
+
+export function emblemSwatchHTML(id: string | undefined | null, sizeClass = ''): string {
+  const e = emblemDef(id);
+  return `<span class="emblem-swatch ${sizeClass}" style="background:${e.bg};color:${e.color};border-color:${e.color}" aria-hidden="true">${e.symbol}</span>`;
+}
+
+export const QUICK_CHAT_KEYWORDS_UI: string[] = (() => {
+  const shared = sharedExport<string[]>('QUICK_CHAT_KEYWORDS');
+  if (Array.isArray(shared) && shared.length && shared.every((k) => typeof k === 'string')) {
+    return shared;
+  }
+  return [
+    'Help!',
+    'Boss here!',
+    'Heal please',
+    'Wait',
+    'Go!',
+    'Puzzle here',
+    'Loot here',
+    'Well fought',
+    'Thank you',
+    'Sorry'
+  ];
+})();
+
+export interface ShopItemUiDef {
+  id: string;
+  name: string;
+  desc: string;
+  price: number;
+  kind: string;
+  refId?: string;
+}
+
+/** Contract mirror of SHOP_ITEMS (same ids/prices) until shared data lands. */
+const SHOP_MIRROR: ShopItemUiDef[] = [
+  { id: 'buy_emberfang_dagger', name: 'Emberfang Dagger', desc: 'Blackened fang blade with a smouldering crimson core. Fast, vicious, silent — can set foes burning.', price: 600, kind: 'weapon', refId: 'emberfang_dagger' },
+  { id: 'buy_morning_star', name: 'Morning Star', desc: 'Spiked iron ball on a heavy chain. Slow to swing, ruinous on impact.', price: 1000, kind: 'weapon', refId: 'morning_star' },
+  { id: 'buy_oathrune_sword', name: 'Oathrune Sword', desc: 'Ornate dark blade etched with glowing oath-runes that flare on every swing.', price: 1200, kind: 'weapon', refId: 'oathrune_sword' },
+  { id: 'buy_miracle_blade', name: 'Miracle Blade', desc: 'A slender relic blade of impossible craftsmanship, said to remember every oath.', price: 3000, kind: 'weapon', refId: 'miracle_blade' },
+  { id: 'buy_crusader_helm', name: 'Crusader Great Helm', desc: 'A great helm of the old crusade. Heavy, holy, unyielding (+12 DEF).', price: 900, kind: 'helmet', refId: 'crusader_helm' },
+  { id: 'buy_flask_upgrade', name: 'Flask Upgrade', desc: 'Permanently +1 max flask charge (repeatable, up to 8). Refills at shrines.', price: 800, kind: 'flask_upgrade' },
+  { id: 'buy_ember_tonic', name: 'Ember Tonic', desc: 'Restore 1 flask charge right now (capped at your max).', price: 120, kind: 'consumable' },
+  { id: 'buy_emblem_knight', name: 'Emblem: Knight Shield', desc: 'Unlock the Knight sigil for your shield and blade.', price: 250, kind: 'emblem', refId: 'knight' },
+  { id: 'buy_emblem_warrior', name: 'Emblem: Warrior Flame', desc: 'Unlock the Warrior sigil for your shield and blade.', price: 250, kind: 'emblem', refId: 'warrior' },
+  { id: 'buy_emblem_mage', name: 'Emblem: Mage Star', desc: 'Unlock the Mage sigil for your shield and blade.', price: 250, kind: 'emblem', refId: 'mage' },
+  { id: 'buy_emblem_assassin', name: 'Emblem: Assassin Veil', desc: 'Unlock the Assassin sigil for your shield and blade.', price: 250, kind: 'emblem', refId: 'assassin' },
+  { id: 'buy_emblem_dragon', name: 'Emblem: Dragon Sigil', desc: 'Unlock the Dragon sigil for your shield and blade.', price: 250, kind: 'emblem', refId: 'dragon' },
+  { id: 'buy_respec', name: 'Respec Attributes', desc: 'Refund all allocated attribute points at the shrine.', price: 400, kind: 'respec' },
+  { id: 'buy_character_change', name: 'Change Character', desc: 'Reshape appearance free at a shrine; changing class costs 300 gold.', price: 300, kind: 'character_change' }
+];
+
+export const SHOP_ITEMS_UI: ShopItemUiDef[] = (() => {
+  const shared = sharedExport<Array<Record<string, unknown>>>('SHOP_ITEMS');
+  if (!Array.isArray(shared) || shared.length === 0) return SHOP_MIRROR;
+  const out: ShopItemUiDef[] = [];
+  for (const s of shared) {
+    if (typeof s.id !== 'string' || typeof s.price !== 'number') continue;
+    out.push({
+      id: s.id,
+      name: typeof s.name === 'string' ? s.name : s.id,
+      desc: typeof s.desc === 'string' ? s.desc : '',
+      price: s.price,
+      kind: typeof s.kind === 'string' ? s.kind : 'consumable',
+      refId: typeof s.refId === 'string' ? s.refId : undefined
+    });
+  }
+  return out.length ? out : SHOP_MIRROR;
+})();
+
+/** Shop unlock price for a Sketchfab starting weapon, if it is sold. */
+export function shopUnlockNote(weaponId: string): string {
+  const item = SHOP_ITEMS_UI.find((i) => i.kind === 'weapon' && (i.refId === weaponId || i.id === weaponId));
+  return item
+    ? ` Preview shown — unlock permanently at a shrine shop for ${item.price} gold.`
+    : '';
+}
+
+export const STORY_INTRO = {
+  chapter: 1,
+  title: 'Chapter 1 — The Ashen Awakening',
+  paragraphs: [
+    'Two souls wake beneath a broken sky, bound by an oath neither remembers swearing. The Forgotten Kingdom lies in cinders, its shrines cold, its king fallen — and the curse that shattered the realm now hunts whatever still breathes.',
+    'Kindle the shrines to hold back the dark. Face the Curse Bearers who guard the old roads: the Ashen Warden at the Cinder Gate, the Hollow Beast of the Whispering Forest, the Queen of Shadows in the Sunken Ruins — and at last Malakor, the Fallen King, who broke the world to keep it.',
+    'You cannot do this alone. Heal together, fall together, rise together. Two souls, one destiny — keep the oath, or join the ash.'
+  ],
+  firstObjective: 'First objective: kindle a shrine, then face the Ashen Warden.'
+};
+
+/**
+ * Full controls reference (menu overlay + in-game pause). Documents the
+ * REAL engine binds (verified in GameEngine.ts) plus the v3 keys the UI
+ * layer claims: R flask, G bond heal, T quick chat, B shrine/shop,
+ * Tab journal, Enter chat, V ping marker.
+ */
+export function controlsHTML(): string {
+  const row = (keys: string, action: string) =>
+    `<div class="control-row"><span class="control-keys">${keys}</span><span>${action}</span></div>`;
+  return `
+  <div class="controls-grid">
+    <div>
+      <h3 class="serif controls-head">Keyboard &amp; Mouse</h3>
+      ${row('W A S D / Arrows', 'Move')}
+      ${row('Mouse', 'Camera (click the world to lock the pointer; drag also works)')}
+      ${row('Left Mouse', 'Light attack — hold for a charged attack')}
+      ${row('Shift + Left Mouse / H', 'Heavy attack')}
+      ${row('Right Mouse (hold)', 'Block / parry (tap = heavy attack)')}
+      ${row('Shift', 'Sprint')}
+      ${row('Alt', 'Walk slowly')}
+      ${row('Space', 'Dodge roll')}
+      ${row('J', 'Jump')}
+      ${row('V', 'Ping marker for your partner (Shift+V = loot ping)')}
+      ${row('F / Middle Mouse', 'Lock on / release target (Z / X or wheel cycles targets)')}
+      ${row('Mouse Wheel', 'Camera distance')}
+      ${row('E', 'Interact / revive partner / puzzle stones')}
+      ${row('Q', 'Class special ability')}
+      ${row('R', 'Drink flask (limited heal — refill at shrines)')}
+      ${row('G', 'Bond Heal — shared heal when the bond meter is ready')}
+      ${row('C', 'Switch weapon')}
+      ${row('B', 'Shrine menu &amp; shop (near a lit shrine)')}
+      ${row('T', 'Quick-chat keywords')}
+      ${row('Enter', 'Chat (try /help, /heal, /boss, /wait, /go)')}
+      ${row('Tab', 'Story journal')}
+      ${row('I', 'Gear &amp; attributes')}
+      ${row('Y', 'Eternal Bond (stand near your partner)')}
+      ${row('1 – 5', 'Emotes: wave / sit / point / bow / cheer')}
+      ${row('Esc', 'Pause menu (difficulty, settings, controls)')}
+    </div>
+    <div>
+      <h3 class="serif controls-head">Touch (Phone &amp; Tablet)</h3>
+      ${row('Left thumbstick', 'Move (SPRINT toggle above it)')}
+      ${row('Drag right side', 'Camera')}
+      ${row('Sword button', 'Attack — hold for charged')}
+      ${row('HEAVY / DODGE / BLOCK', 'Heavy attack / dodge roll / hold to block &amp; parry')}
+      ${row('JUMP', 'Jump')}
+      ${row('SPEC', 'Class special ability')}
+      ${row('FLASK', 'Drink flask (limited heal)')}
+      ${row('BOND', 'Bond Heal when the meter is ready')}
+      ${row('USE', 'Interact / revive / puzzle stones')}
+      ${row('LOCK / SWAP', 'Lock on / switch weapon')}
+      ${row('PING', 'Drop a marker for your partner (danger / loot / here)')}
+      ${row('CHAT', 'Quick-chat keywords')}
+      ${row('SHRINE', 'Shrine menu &amp; shop (near a lit shrine)')}
+      ${row('GEAR / MENU', 'Equipment &amp; journal / pause menu')}
+      <p class="field-note">Landscape is recommended on phones. Buttons respect your
+      screen safe areas; panels scroll if they do not fit.</p>
+    </div>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ */
 /* Appearance palettes (expanded; hex values are what gets stored)     */
 /* ------------------------------------------------------------------ */
 
@@ -385,7 +732,8 @@ export function defaultAppearance(): ExtendedAppearance {
     classId: 'knight',
     startingWeapon: 'longsword',
     startingShield: 'knight_shield',
-    accessory: 0
+    accessory: 0,
+    emblemId: 'oath'
   };
 }
 
@@ -400,7 +748,8 @@ export function loadSavedAppearance(): ExtendedAppearance {
         startingWeapon: cls.startingWeapon,
         startingShield: cls.startingShield,
         ...parsed,
-        hairStyle: clamp(Math.round(parsed.hairStyle || 0), 0, HAIR_STYLE_LABELS.length - 1)
+        hairStyle: clamp(Math.round(parsed.hairStyle || 0), 0, HAIR_STYLE_LABELS.length - 1),
+        emblemId: EMBLEMS_UI.some((e) => e.id === parsed.emblemId) ? parsed.emblemId : 'oath'
       };
     }
   } catch {
@@ -453,7 +802,7 @@ export interface CreatorOptions {
 }
 
 type View = 'menu' | 'creator';
-type Overlay = 'multiplayer' | 'settings' | 'credits' | 'welcome' | null;
+type Overlay = 'multiplayer' | 'settings' | 'credits' | 'welcome' | 'controls' | 'story' | null;
 
 export class CharacterCreatorUI {
   private root: HTMLElement;
@@ -595,9 +944,17 @@ export class CharacterCreatorUI {
           ${item('new', 'New Adventure', 'Forge a private co-op realm and begin')}
           ${item('character', 'Character', `${this.escapeHtml(this.appearance.name || 'Unnamed Soul')} · ${cls.name} — shape your hero`)}
           ${item('multiplayer', 'Multiplayer', 'Create a realm or join your partner by code')}
+          ${item('controls', 'Controls', 'Keyboard, mouse & touch — every button explained')}
           ${item('settings', 'Settings', 'Graphics, audio, camera and accessibility')}
-          ${item('credits', 'Credits', 'The maker, the world and the controls')}
+          ${item('credits', 'Credits', 'The maker and the world')}
         </nav>
+        ${difficultyPickerHTML(loadDifficulty(), true)}
+        <button type="button" class="story-intro-card" data-menu-action="story">
+          <span class="story-intro-eyebrow">${STORY_INTRO.title}</span>
+          <span class="story-intro-text">Two souls wake beneath a broken sky, bound by an oath
+          neither remembers swearing. Kindle the shrines, face the Curse Bearers, and keep
+          each other alive. <b>Read the story →</b></span>
+        </button>
         <div class="creator-status" role="status">${this.escapeHtml(this.statusMsg)}</div>
         <div class="menu-foot">
           <button type="button" class="text-link" data-menu-action="welcome">Creator's welcome note</button>
@@ -721,6 +1078,21 @@ export class CharacterCreatorUI {
              <div class="class-box" data-class-box></div>
              <p class="field-note">Changing class resets starting weapon, shield and armour.</p>`
           )}
+          ${this.fieldBlock(
+            'Emblem Sigil',
+            'emblemId',
+            `<div class="emblem-grid">
+               ${EMBLEMS_UI.map(
+                 (e) => `<button type="button" class="emblem-btn" data-field="emblemId" data-value="${e.id}"
+                    aria-label="Emblem ${e.name}">
+                    ${emblemSwatchHTML(e.id, 'emblem-swatch-lg')}
+                    <span>${e.name}</span>
+                  </button>`
+               ).join('')}
+             </div>
+             <p class="field-note">Your sigil is painted on your shield and blade, and shown to
+             your partner. More emblems unlock at shrine shops (250 gold); change anytime in-game.</p>`
+          )}
         </div>
 
         <div data-tabpanel="face" ${this.activeTab !== 'face' ? 'hidden' : ''}>
@@ -774,7 +1146,9 @@ export class CharacterCreatorUI {
                 value: wid,
                 label: WEAPONS[wid].name.split(' ').slice(-1)[0]
               }))
-            )}<p class="field-note" data-weapon-desc></p>`
+            )}<p class="field-note" data-weapon-desc></p>
+             <p class="field-note">Emberfang, Oathrune, Morning Star and Miracle Blade are
+             shrine-shop unlocks (600–3000 gold) — preview them here, earn them in the realm.</p>`
           )}
           ${this.fieldBlock(
             'Starting Shield',
@@ -899,11 +1273,11 @@ export class CharacterCreatorUI {
               Full attributions and source links are in ASSET_MANIFEST.md.</p>
            <div class="class-box">
              <strong class="gold-text">Controls</strong><br/>
-             <b>WASD</b> Move · <b>Mouse</b> Camera · <b>Shift</b> Sprint · <b>Space</b> Dodge<br/>
-             <b>Left Click</b> Light / hold for Charged · <b>Right Click</b> Block &amp; Heavy<br/>
-             <b>F</b> Lock-On · <b>Q</b> Special · <b>R</b> Heal · <b>C</b> Switch Weapon<br/>
-             <b>E</b> Interact / Revive · <b>B</b> Eternal Bond · <b>Tab</b> Inventory · <b>Esc</b> Pause<br/>
-             On mobile: left thumbstick, drag right side for camera, on-screen combat buttons.
+             <b>WASD</b> Move · <b>Mouse</b> Camera · <b>Shift</b> Sprint · <b>Space</b> Dodge · <b>J</b> Jump · <b>V</b> Ping<br/>
+             <b>Left Click</b> Light / hold Charged · <b>Right Click</b> Block, parry &amp; Heavy<br/>
+             <b>F</b> Lock-On · <b>Q</b> Special · <b>R</b> Flask · <b>G</b> Bond Heal · <b>H</b> Heavy · <b>Y</b> Eternal Bond<br/>
+             <b>E</b> Interact · <b>B</b> Shrine &amp; Shop · <b>T</b> Quick Chat · <b>Tab</b> Journal · <b>Esc</b> Pause<br/>
+             Full keyboard, mouse &amp; touch list: <b>Controls</b> on the main menu.
            </div>
            <button type="button" class="secondary-btn" data-credits-welcome>Creator's Welcome Note</button>
          </div>`
@@ -912,6 +1286,18 @@ export class CharacterCreatorUI {
         this.overlay = 'welcome';
         this.renderOverlay();
       });
+    } else if (this.overlay === 'controls') {
+      host.innerHTML = shell('Controls', controlsHTML());
+    } else if (this.overlay === 'story') {
+      host.innerHTML = shell(
+        STORY_INTRO.title,
+        `<div class="story-body">
+           ${STORY_INTRO.paragraphs.map((p) => `<p>${p}</p>`).join('')}
+           <div class="class-box"><strong class="gold-text">${STORY_INTRO.firstObjective}</strong><br/>
+           Your objective tracker and story journal (Tab) will guide both souls chapter by chapter.</div>
+           <button type="button" class="primary-btn" data-overlay-close>Begin the Oath</button>
+         </div>`
+      );
     } else if (this.overlay === 'multiplayer') {
       host.innerHTML = shell(
         'Multiplayer',
@@ -927,6 +1313,9 @@ export class CharacterCreatorUI {
                 </div>`
              : ''
          }
+         ${difficultyPickerHTML(loadDifficulty(), true)}
+         <p class="field-note">Difficulty is set by whoever creates the realm; the host can
+         change it later from the pause menu. Joining a partner keeps their realm's difficulty.</p>
          <button type="button" class="primary-btn" data-action="begin" data-busy-disable>Create Private Co-Op Room</button>
          <div class="join-row">
            <div class="join-field">
@@ -940,6 +1329,7 @@ export class CharacterCreatorUI {
          <div class="creator-status" role="status">${this.escapeHtml(this.statusMsg)}</div>`
       );
       this.bindActionButtons(host);
+      bindDifficultyPicker(host);
       this.pollPublicLinkOnce();
     }
 
@@ -1070,11 +1460,14 @@ export class CharacterCreatorUI {
         } else if (action === 'multiplayer') this.openOverlay('multiplayer');
         else if (action === 'settings') this.openOverlay('settings');
         else if (action === 'credits') this.openOverlay('credits');
+        else if (action === 'controls') this.openOverlay('controls');
+        else if (action === 'story') this.openOverlay('story');
         else if (action === 'welcome') this.openOverlay('welcome');
       });
     });
 
     this.bindActionButtons(this.root);
+    bindDifficultyPicker(this.root);
 
     this.root.querySelectorAll<HTMLElement>('[data-ctab]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -1171,6 +1564,8 @@ export class CharacterCreatorUI {
         return FACIAL_HAIR_STYLES[a.facialHair || 0] || '';
       case 'accessory':
         return ACCESSORIES[a.accessory || 0] || '';
+      case 'emblemId':
+        return emblemDef(a.emblemId).name;
       case 'startingWeapon':
         return WEAPONS[a.startingWeapon || CLASSES[a.classId].startingWeapon].name;
       case 'startingShield':
@@ -1219,14 +1614,14 @@ export class CharacterCreatorUI {
     }
     const wep = WEAPONS[this.appearance.startingWeapon || cls.startingWeapon];
     const wepDesc = this.root.querySelector<HTMLElement>('[data-weapon-desc]');
-    if (wepDesc) wepDesc.textContent = `${wep.name} — ${wep.description}`;
+    if (wepDesc) wepDesc.textContent = `${wep.name} — ${wep.description}${shopUnlockNote(wep.id)}`;
     const armor = ARMORS[this.appearance.armorPreset];
     const armorDesc = this.root.querySelector<HTMLElement>('[data-armor-desc]');
     if (armorDesc) armorDesc.textContent = `${armor.name} (DEF ${armor.defense}) — ${armor.description}`;
 
     const sub = this.root.querySelector<HTMLElement>('[data-preview-sub]');
     if (sub) {
-      sub.textContent = `${this.appearance.gender === 'male' ? 'Male' : 'Female'} ${cls.name} · ${wep.name} · ${armor.name}`;
+      sub.textContent = `${emblemDef(this.appearance.emblemId).symbol} ${this.appearance.gender === 'male' ? 'Male' : 'Female'} ${cls.name} · ${wep.name} · ${armor.name}`;
     }
     const summarySub = this.root.querySelector<HTMLElement>('[data-summary-sub]');
     if (summarySub) {
@@ -1234,8 +1629,11 @@ export class CharacterCreatorUI {
     }
     const summary = this.root.querySelector<HTMLElement>('[data-summary]');
     if (summary) {
+      const diff = difficultyDef(loadDifficulty());
       const rows: Array<[string, string]> = [
         ['Class', `${cls.name} — ${cls.title}`],
+        ['Emblem', `${emblemDef(this.appearance.emblemId).symbol} ${emblemDef(this.appearance.emblemId).name}`],
+        ['Difficulty', `${diff.name} · ${diff.flasks} flasks (set on the main menu)`],
         ['Special', cls.specialName],
         ['Weapon', wep.name],
         ['Shield', this.selectedLabel('startingShield')],

@@ -14,15 +14,36 @@ import {
   WorldEnvironmentState
 } from '../../../shared/types';
 import { assetManager, ModelKey } from './assetLoader';
-import { generateGlowSpriteTexture, generateTerrainPBRTextures } from './pbrTextures';
+import { generateCobbleTexture, generateGlowSpriteTexture, generateTerrainPBRTextures } from './pbrTextures';
 import { AdaptiveQualityController, ResolvedGraphicsProfile } from './graphicsSettings';
 
+/** v3 snapshot extras (all optional; absent on old servers). */
+export interface V3WorldState {
+  puzzles?: Array<{
+    id: string; name?: string; solved?: boolean; progress?: number;
+    nodes?: Array<{ id: string; label?: string; pos: { x: number; y: number; z: number }; active?: boolean }>;
+  }>;
+  markers?: Array<{
+    id: string; kind?: string; pos: { x: number; y: number; z: number }; expiresAt?: number;
+  }>;
+  story?: {
+    objectiveText?: string; objectiveHint?: string;
+    objectivePos?: { x: number; y: number; z: number };
+    pos?: { x: number; y: number; z: number };
+  };
+}
+
 export interface WorldHandles {
+  /** v3 instance counts for perf reporting. */
+  v3InstanceCounts?: Record<string, number>;
   waterMesh: THREE.Mesh;
   foliageGroups: THREE.Object3D[];
   shrineVisuals: Map<
     string,
-    { flame: THREE.Mesh; light: THREE.PointLight; ring: THREE.Mesh; glow: THREE.Sprite }
+    {
+      flame: THREE.Mesh; light: THREE.PointLight; ring: THREE.Mesh; glow: THREE.Sprite;
+      shopGlow?: THREE.Sprite; shopBanner?: THREE.Object3D;
+    }
   >;
   chestVisuals: Map<string, { closedMesh: THREE.Group; openMesh: THREE.Group; glow: THREE.Mesh }>;
   collectibleVisuals: Map<string, THREE.Group>;
@@ -41,7 +62,8 @@ export interface WorldHandles {
     collectibles: CollectibleState[],
     doors: CoopDoorState[],
     traps: TrapState[],
-    scene: THREE.Scene
+    scene: THREE.Scene,
+    v3?: V3WorldState
   ) => void;
 }
 
@@ -160,6 +182,7 @@ export function buildFantasyWorld(
 
   const adaptive = new AdaptiveQualityController(profile.adaptive);
   const glowTex = generateGlowSpriteTexture();
+  const v3InstanceCounts: Record<string, number> = {};
 
   // 1. HDRI Environment Reflection Map (kept subtle: moonlight ambience,
   // not daylight fill)
@@ -515,9 +538,12 @@ export function buildFantasyWorld(
       const mossPatch = Math.max(0, Math.sin(wx * 0.07 + 2) * Math.cos(wz * 0.06) - 0.2);
       tempCol.lerp(colGrass, mossPatch * 0.4);
     }
-    colors[i * 3] = Math.max(0, Math.min(1, tempCol.r + n));
-    colors[i * 3 + 1] = Math.max(0, Math.min(1, tempCol.g + n));
-    colors[i * 3 + 2] = Math.max(0, Math.min(1, tempCol.b + n));
+    // v3 Low-preset fix: no shadows/bloom there made spawn ground muddy;
+    // lift vertex colours so Low reads clearly without washing out.
+    const lowLift = profile.mode === 'low' ? 0.09 : 0;
+    colors[i * 3] = Math.max(0, Math.min(1, tempCol.r + n + lowLift));
+    colors[i * 3 + 1] = Math.max(0, Math.min(1, tempCol.g + n + lowLift));
+    colors[i * 3 + 2] = Math.max(0, Math.min(1, tempCol.b + n + lowLift * 0.7));
   }
   terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   terrainGeo.computeVertexNormals();
@@ -535,6 +561,7 @@ export function buildFantasyWorld(
   }
 
   const terrainMat = new THREE.MeshStandardMaterial({
+    color: profile.mode === 'low' ? '#d8e2cc' : '#ffffff',
     map: grassDiff,
     normalMap: grassNor,
     normalScale: new THREE.Vector2(0.85, 0.85),
@@ -569,6 +596,81 @@ export function buildFantasyWorld(
     roadMesh.position.set(0, 0.06, -86);
     roadMesh.receiveShadow = true;
     scene.add(roadMesh);
+  }
+
+
+  // 4b. v3 cobble streets & paths: terrain-hugging ribbon strips linking
+  // village <-> shrines <-> arenas (procedural cobble texture fallback).
+  {
+    const cobbleTex = assetManager.getTexture('tex_cobble_diff')?.clone() || generateCobbleTexture();
+    cobbleTex.wrapS = THREE.RepeatWrapping;
+    cobbleTex.wrapT = THREE.RepeatWrapping;
+    cobbleTex.needsUpdate = true;
+    const pathMat = new THREE.MeshStandardMaterial({
+      map: cobbleTex, color: '#6e737c', roughness: 0.8, metalness: 0,
+      envMapIntensity: 0.6, polygonOffset: true, polygonOffsetFactor: -1
+    });
+    const dirtMat = new THREE.MeshStandardMaterial({
+      map: cobbleTex, color: '#5d4e39', roughness: 0.95, metalness: 0,
+      polygonOffset: true, polygonOffsetFactor: -1
+    });
+    const buildPath = (
+      pts: Array<[number, number]>, width: number, mat: THREE.Material
+    ) => {
+      // Resample polyline every ~3m so the ribbon hugs terrain height.
+      const samples: Array<[number, number]> = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [ax, az] = pts[i]; const [bx, bz] = pts[i + 1];
+        const len = Math.hypot(bx - ax, bz - az);
+        const steps = Math.max(1, Math.round(len / 3));
+        for (let k = 0; k < steps; k++) {
+          samples.push([ax + (bx - ax) * (k / steps), az + (bz - az) * (k / steps)]);
+        }
+      }
+      samples.push(pts[pts.length - 1]);
+      const verts: number[] = []; const uvs: number[] = []; const idx: number[] = [];
+      let dist = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const [x, z] = samples[i];
+        const [px, pz] = samples[Math.max(0, i - 1)];
+        const [nx, nz] = samples[Math.min(samples.length - 1, i + 1)];
+        let dx = nx - px, dz = nz - pz;
+        const dl = Math.hypot(dx, dz) || 1; dx /= dl; dz /= dl;
+        if (i > 0) dist += Math.hypot(x - samples[i - 1][0], z - samples[i - 1][1]);
+        for (const side of [-1, 1]) {
+          const vx = x + (-dz) * side * width / 2;
+          const vz = z + dx * side * width / 2;
+          verts.push(vx, getTerrainHeight(vx, vz) + 0.07, vz);
+          uvs.push(side * 0.5 + 0.5, dist / 3.2);
+        }
+        if (i > 0) {
+          const a = (i - 1) * 2;
+          idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      return samples.length;
+    };
+    let pathVerts = 0;
+    // Village streets (cobble).
+    pathVerts += buildPath([[-30, 16], [0, 14], [28, 14]], 4.6, pathMat);
+    pathVerts += buildPath([[0, 30], [0, 14], [0, -14]], 4.6, pathMat);
+    pathVerts += buildPath([[-20, 28], [-6, 18], [12, 6], [22, 2]], 3.4, pathMat);
+    // Village -> forest shrine -> co-op gate -> beast arena approach.
+    pathVerts += buildPath([[4, 12], [30, 11], [52, 10], [76, 12], [96, 20], [110, 30], [128, 38], [140, 42]], 3.6, dirtMat);
+    // Castle courtyard -> castle shrine -> warden arena.
+    pathVerts += buildPath([[0, -52], [-10, -70], [-18, -85]], 3.4, pathMat);
+    pathVerts += buildPath([[0, -96], [0, -112]], 4.2, pathMat);
+    // Village -> ruins shrine -> throne shrine (descending west path).
+    pathVerts += buildPath([[-6, 6], [-30, -8], [-48, -34], [-62, -52], [-72, -66], [-92, -84], [-108, -102], [-122, -118]], 3.4, dirtMat);
+    v3InstanceCounts.pathRibbonSamples = pathVerts;
   }
 
   // 5. Reflective Water River, Pond & Waterfall
@@ -1044,8 +1146,143 @@ export function buildFantasyWorld(
     pushInst(rockKeys[i % rockKeys.length], rx, rz, 1.1 + seeded(i * 61) * 2.5, seeded(i * 67) * Math.PI * 2);
   }
 
+
+  // v3 environment variety: region-true tree species, bush clusters along
+  // paths/forest edge, and extra rock variety. All instanced via the same
+  // buckets; counts scale with the quality preset (Low stays minimal).
+  {
+    const d = profile.vegetationDensity;
+    const regionTrees = Math.round(60 * d);
+    let regionTreesPlaced = 0;
+    for (let i = 0; i < regionTrees; i++) {
+      const zone = i % 4;
+      let x = 0, z = 0, key: ModelKey = 'env_tree_1';
+      if (zone === 0) { // pines on kingdom flanks / castle north
+        x = (seeded(i * 301) > 0.5 ? 1 : -1) * (36 + seeded(i * 307) * 16);
+        z = -140 + seeded(i * 311) * 170; key = i % 8 === 0 ? 'env_pine_1' : 'env_pine_2';
+      } else if (zone === 1) { // willows near pond + river banks
+        const a = seeded(i * 313) * Math.PI * 2;
+        x = 78 + Math.cos(a) * (12 + seeded(i * 317) * 7);
+        z = -14 + Math.sin(a) * (12 + seeded(i * 331) * 7); key = 'env_willow_1';
+      } else if (zone === 2) { // dead trees in the ruins
+        x = -168 + seeded(i * 337) * 105; z = -160 + seeded(i * 347) * 105;
+        key = i % 8 === 2 ? 'env_dead_tree_1' : 'env_dead_tree_2';
+        if (Math.hypot(x + 100, z + 88) < 23 || Math.hypot(x + 150, z + 142) < 27) continue;
+      } else { // oaks (tree_1/2) deep forest
+        x = 58 + seeded(i * 349) * 112; z = -38 + seeded(i * 353) * 112;
+        key = i % 8 === 3 ? 'env_tree_1' : 'env_tree_2';
+        if (Math.abs(z - 12) < 5 && x < 112) continue;
+        if (Math.hypot(x - 146, z - 42) < 25) continue;
+      }
+      if (Math.abs(x) < 9 && z > -140 && z < 26) continue;
+      pushInst(key, x, z, 6.5 + seeded(i * 359) * 5, seeded(i * 367) * Math.PI * 2);
+      regionTreesPlaced++;
+    }
+    v3InstanceCounts.regionTrees = regionTreesPlaced;
+
+    const bushClusters = Math.round(90 * d);
+    let bushPlaced = 0;
+    for (let i = 0; i < bushClusters; i++) {
+      // Cluster along the forest trail, village edge and castle road.
+      const t = seeded(i * 373);
+      let x: number, z: number;
+      if (t < 0.45) { x = 8 + seeded(i * 379) * 100; z = 12 + (seeded(i * 383) > 0.5 ? 1 : -1) * (4.5 + seeded(i * 389) * 3); }
+      else if (t < 0.75) { const a = seeded(i * 397) * Math.PI * 2; x = Math.cos(a) * (17 + seeded(i * 401) * 9); z = 14 + Math.sin(a) * (17 + seeded(i * 409) * 9); }
+      else { x = (seeded(i * 419) > 0.5 ? 1 : -1) * (6.5 + seeded(i * 421) * 3); z = -100 + seeded(i * 431) * 105; if (z > -52 && z < -12) continue; }
+      pushInst(i % 2 ? 'env_bush_1' : 'env_bush_2', x, z,
+        1.15 + seeded(i * 433) * 0.95, seeded(i * 439) * Math.PI * 2);
+      bushPlaced++;
+    }
+    v3InstanceCounts.bushClusters = bushPlaced;
+
+    const extraRocks = Math.round(45 * d);
+    let rocksPlaced = 0;
+    for (let i = 0; i < extraRocks; i++) {
+      const x = -160 + seeded(i * 443) * 330;
+      const z = -160 + seeded(i * 449) * 235;
+      if (Math.abs(x) < 8 && z > -135 && z < 24) continue;
+      pushInst(rockKeys[i % rockKeys.length], x, z,
+        0.55 + seeded(i * 457) * 1.15, seeded(i * 461) * Math.PI * 2);
+      rocksPlaced++;
+    }
+    v3InstanceCounts.extraRocks = rocksPlaced;
+  }
+
+  let instTotal = 0;
   for (const [k, list] of instBuckets.entries()) {
-    addInstancedModel(scene, k, list, k.includes('rock') || k.includes('bush'));
+    instTotal += list.length;
+    addInstancedModel(scene, k, list, k.includes('rock') || k.includes('bush') || k.includes('tree') || k.includes('pine') || k.includes('willow'));
+  }
+  v3InstanceCounts.instancedVegRockTree = instTotal;
+
+
+  // v3 tall grass: instanced crossed blades with a cheap vertex-shader
+  // wind sway (one uniform, no per-instance CPU work). Split into 4
+  // quadrant batches with real bounding spheres so frustum culling works
+  // (unlike the whole-map instanced buckets above).
+  const windUniform = { value: 0 };
+  {
+    const tallCount =
+      profile.mode === 'low' ? 300 :
+      profile.mode === 'medium' ? 900 :
+      profile.mode === 'high' ? 1600 : 2400;
+    v3InstanceCounts.tallGrassRequested = tallCount;
+    const bladeGeo = new THREE.PlaneGeometry(0.55, 1.05, 1, 2);
+    bladeGeo.translate(0, 0.5, 0);
+    const bladeMat = new THREE.MeshStandardMaterial({
+      color: '#4a6b3a', roughness: 0.95, metalness: 0,
+      side: THREE.DoubleSide, emissive: '#16280f', emissiveIntensity: 0.35
+    });
+    bladeMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWindTime = windUniform;
+      shader.vertexShader = 'uniform float uWindTime;\n' + shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         #ifdef USE_INSTANCING
+           float windPhase = instanceMatrix[3][0] * 0.35 + instanceMatrix[3][2] * 0.27;
+           float sway = sin(uWindTime * 1.9 + windPhase) * 0.14 * smoothstep(0.0, 1.05, position.y);
+           transformed.x += sway;
+           transformed.z += sway * 0.6;
+         #endif`
+      );
+    };
+    const quadrants: Array<Array<{ x: number; z: number; s: number; r: number }>> = [[], [], [], []];
+    for (let i = 0; i < tallCount; i++) {
+      const zone = seeded(i * 503);
+      let x: number, z: number;
+      if (zone < 0.55) { x = 54 + seeded(i * 509) * 118; z = -42 + seeded(i * 521) * 118; }
+      else if (zone < 0.85) { x = -52 + seeded(i * 523) * 104; z = -120 + seeded(i * 541) * 180; }
+      else { x = -160 + seeded(i * 547) * 100; z = -155 + seeded(i * 557) * 110; }
+      if (Math.abs(x) < 5.5 && z > -135 && z < 22) continue;
+      if (Math.abs(z - 12) < 3.4 && x > 0 && x < 112) continue;
+      if (Math.hypot(x - 146, z - 42) < 22 || Math.hypot(x, z + 122) < 21) continue;
+      const qi = (x > 20 ? 1 : 0) + (z > -40 ? 2 : 0);
+      quadrants[qi].push({ x, z, s: 0.75 + seeded(i * 563) * 0.85, r: seeded(i * 569) * Math.PI });
+    }
+    v3InstanceCounts.tallGrass = quadrants.reduce((n, l) => n + l.length, 0);
+    const dummy = new THREE.Object3D();
+    for (const list of quadrants) {
+      if (list.length === 0) continue;
+      // Two crossed blades per tuft via a second instanced mesh rotated 90°.
+      for (const cross of [0, Math.PI / 2]) {
+        const inst = new THREE.InstancedMesh(bladeGeo, bladeMat, list.length);
+        list.forEach((t, i) => {
+          dummy.position.set(t.x, getTerrainHeight(t.x, t.z) - 0.03, t.z);
+          dummy.rotation.set(0, t.r + cross, 0);
+          dummy.scale.setScalar(t.s);
+          dummy.updateMatrix();
+          inst.setMatrixAt(i, dummy.matrix);
+          const v = 0.8 + seeded(i * 7 + cross) * 0.45;
+          inst.setColorAt(i, new THREE.Color(v * 0.9, v, v * 0.82));
+        });
+        inst.instanceMatrix.needsUpdate = true;
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+        inst.computeBoundingSphere();
+        inst.frustumCulled = true;
+        inst.receiveShadow = true;
+        scene.add(inst);
+      }
+    }
   }
 
   // Mossy logs, stumps & bioluminescent mushrooms: instanced (previously 50
@@ -1249,9 +1486,27 @@ export function buildFantasyWorld(
     const light = new THREE.PointLight('#ff9a3c', 18, 24, 2);
     light.position.y = 2.1;
     grp.add(flame, glow, ring, light);
+    // v3 shrine shop cue: market stall + banner + gold glow beside the
+    // shrine (bright when lit = shop/rest/travel available, dim unlit).
+    const stall = assetManager.spawnClone('env_market_stall', 2.5);
+    stall.position.set(3.1, 0, 1.6);
+    stall.rotation.y = -0.7;
+    const banner = assetManager.spawnClone('env_banner', 3.1);
+    banner.position.set(-2.7, 0, 1.9);
+    banner.rotation.y = 0.5;
+    const shopGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: glowTex, color: '#e8c877', transparent: true, opacity: 0.4,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      })
+    );
+    shopGlow.position.set(3.1, 2.5, 1.6);
+    shopGlow.scale.set(3.2, 3.2, 1);
+    grp.add(stall, banner, shopGlow);
     scene.add(grp);
     addBlobShadow(sp.x, sp.z, 2.1, y);
-    shrineVisuals.set(sp.id, { flame, light, ring, glow });
+    addBlobShadow(sp.x + 3.1, sp.z + 1.6, 1.7, y);
+    shrineVisuals.set(sp.id, { flame, light, ring, glow, shopGlow, shopBanner: banner });
   }
 
   // 12. Interactive Treasure Chests & Crates
@@ -1532,8 +1787,10 @@ export function buildFantasyWorld(
     collectibles,
     doors,
     traps,
-    sc
+    sc,
+    v3
   ) => {
+    windUniform.value = time;
     frameCounter++;
     // Adaptive quality ('auto' preset only): scale cheap-to-toggle costs —
     // particle/rain draw ranges, cloud visibility, shadow-map cadence.
@@ -1611,7 +1868,7 @@ export function buildFantasyWorld(
       dirLight.color.copy(moonTint);
       dirLight.intensity = 0.85 * (isOvercast ? 0.6 : 1.0) + flash * 4.0;
     }
-    ambientLight.intensity = 0.42 + daylight * 0.5 + flash * 1.2;
+    ambientLight.intensity = 0.42 + daylight * 0.5 + flash * 1.2 + (profile.mode === 'low' ? 0.22 : 0);
     // Environment reflections + exposure breathe with the day cycle: dim,
     // candlelit nights; slightly brighter (never washed-out) days.
     scene.environmentIntensity = profile.envMapIntensity * (0.5 + daylight * 0.55);
@@ -1765,6 +2022,11 @@ export function buildFantasyWorld(
       const glowScale = 3.4 * flicker;
       v.glow.scale.set(glowScale, glowScale, 1);
       v.light.intensity = s.lit ? 18 * flicker : 2.2;
+      if (v.shopGlow) {
+        v.shopGlow.visible = s.lit;
+        v.shopGlow.material.opacity = (0.32 + Math.sin(time * 2.2) * 0.08) * flicker;
+      }
+      if (v.shopBanner) v.shopBanner.rotation.y = 0.5 + Math.sin(time * 1.4) * 0.06;
       v.ring.visible = s.lit;
       (v.ring.material as THREE.MeshBasicMaterial).opacity =
         0.38 + Math.sin(time * 2.4) * 0.12;
@@ -1809,9 +2071,221 @@ export function buildFantasyWorld(
         ? 2.4 + Math.sin(time * 10) * 0.7
         : 0.45;
     }
+
+    // ---- v3 snapshot visuals: puzzles, ping markers, story objective ----
+    syncV3Visuals(time, v3);
   };
 
+  // Persistent v3 visual pools (created lazily, reused across snapshots).
+  const puzzleVisuals = new Map<string, {
+    grp: THREE.Group; core: THREE.Mesh; ring: THREE.Mesh; flame?: THREE.Mesh;
+  }>();
+  const markerVisuals = new Map<string, {
+    grp: THREE.Group; icon: THREE.Mesh; beam: THREE.Mesh; ring: THREE.Mesh;
+  }>();
+  const objectiveBeam = (() => {
+    const grp = new THREE.Group();
+    const beam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.35, 0.9, 26, 12, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: '#e8c877', transparent: true, opacity: 0.28,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false
+      })
+    );
+    beam.position.y = 13;
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.5, 2.0, 36),
+      new THREE.MeshBasicMaterial({
+        color: '#e8c877', transparent: true, opacity: 0.7,
+        side: THREE.DoubleSide, depthWrite: false
+      })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.12;
+    const diamond = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.55, 0),
+      new THREE.MeshBasicMaterial({ color: '#f5d98b', fog: false })
+    );
+    diamond.position.y = 3.2;
+    grp.add(beam, ring, diamond);
+    grp.visible = false;
+    grp.userData.diamond = diamond;
+    grp.userData.ring = ring;
+    scene.add(grp);
+    return grp;
+  })();
+
+  const disposeGroup = (grp: THREE.Group) => {
+    grp.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.geometry?.dispose();
+        (mesh.material as THREE.Material)?.dispose?.();
+      }
+    });
+  };
+  function syncV3Visuals(time: number, v3?: V3WorldState) {
+    // Puzzle nodes: rune stone / brazier / pressure plate by label.
+    const seenNodes = new Set<string>();
+    for (const puzzle of v3?.puzzles ?? []) {
+      for (const node of puzzle.nodes ?? []) {
+        const key = `${puzzle.id}:${node.id}`;
+        seenNodes.add(key);
+        let v = puzzleVisuals.get(key);
+        if (!v) {
+          const label = (node.label || '').toLowerCase();
+          const isBrazier = label.includes('brazier') || label.includes('flame') || label.includes('fire');
+          const isPlate = label.includes('plate') || label.includes('seal') || label.includes('pad');
+          const grp = new THREE.Group();
+          const stoneMat = new THREE.MeshStandardMaterial({
+            color: '#4b4f5a', roughness: 0.85, metalness: 0.1
+          });
+          let core: THREE.Mesh;
+          let flame: THREE.Mesh | undefined;
+          if (isPlate) {
+            const plate = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.3, 0.22, 20), stoneMat);
+            plate.position.y = 0.11;
+            core = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.72, 0.72, 0.1, 20),
+              new THREE.MeshBasicMaterial({ color: '#6b5a9e' })
+            );
+            core.position.y = 0.26;
+            grp.add(plate, core);
+          } else if (isBrazier) {
+            const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.3, 0.5, 12), stoneMat);
+            bowl.position.y = 0.85;
+            const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 0.7, 8), stoneMat);
+            stem.position.y = 0.35;
+            flame = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.34, 1),
+              new THREE.MeshBasicMaterial({ color: '#5a6270', fog: false })
+            );
+            flame.position.y = 1.45;
+            flame.scale.set(0.8, 1.5, 0.8);
+            core = flame;
+            grp.add(bowl, stem, flame);
+          } else {
+            const stone = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.9, 0.5), stoneMat);
+            stone.position.y = 0.95;
+            stone.rotation.y = seeded(node.pos.x) * 0.6;
+            stone.castShadow = true;
+            core = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.3, 0),
+              new THREE.MeshBasicMaterial({ color: '#6b5a9e', fog: false })
+            );
+            core.position.set(0, 1.45, 0.34);
+            grp.add(stone, core);
+          }
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(1.05, 1.3, 32),
+            new THREE.MeshBasicMaterial({
+              color: '#a78bfa', transparent: true, opacity: 0.45,
+              side: THREE.DoubleSide, depthWrite: false
+            })
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.y = 0.08;
+          grp.add(ring);
+          grp.position.set(node.pos.x, node.pos.y, node.pos.z);
+          scene.add(grp);
+          v = { grp, core, ring, flame };
+          puzzleVisuals.set(key, v);
+        }
+        const solved = Boolean(puzzle.solved);
+        const active = Boolean(node.active) || solved;
+        const col = solved ? '#4ade80' : active ? '#e8c877' : '#6b5a9e';
+        (v.core.material as THREE.MeshBasicMaterial).color.set(
+          v.flame && !active ? '#5a6270' : v.flame ? '#ffb45e' : col
+        );
+        v.core.rotation.y = time * (active ? 2.6 : 0.8);
+        const pulse = active ? 1 + Math.sin(time * 5) * 0.14 : 1;
+        if (v.flame) v.flame.scale.set(0.8 * pulse, (active ? 1.7 : 0.7) * pulse, 0.8 * pulse);
+        else v.core.scale.setScalar(pulse);
+        const ringMat = v.ring.material as THREE.MeshBasicMaterial;
+        ringMat.color.set(col);
+        ringMat.opacity = active ? 0.65 + Math.sin(time * 4) * 0.2 : 0.3;
+        v.ring.rotation.z = time * 0.9;
+      }
+    }
+    for (const [key, v] of puzzleVisuals.entries()) {
+      if (!seenNodes.has(key)) {
+        scene.remove(v.grp);
+        disposeGroup(v.grp);
+        puzzleVisuals.delete(key);
+      }
+    }
+
+    // Ping markers: beacon + floating icon, colour by kind.
+    const MARKER_COLORS: Record<string, string> = {
+      danger: '#ef4444', loot: '#fbbf24', here: '#38bdf8', boss: '#c084fc'
+    };
+    const seenMarkers = new Set<string>();
+    for (const marker of v3?.markers ?? []) {
+      seenMarkers.add(marker.id);
+      let v = markerVisuals.get(marker.id);
+      if (!v) {
+        const col = MARKER_COLORS[marker.kind || 'here'] || MARKER_COLORS.here;
+        const grp = new THREE.Group();
+        const beam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.13, 0.34, 6.5, 10, 1, true),
+          new THREE.MeshBasicMaterial({
+            color: col, transparent: true, opacity: 0.4,
+            blending: THREE.AdditiveBlending, depthWrite: false,
+            side: THREE.DoubleSide, fog: false
+          })
+        );
+        beam.position.y = 3.25;
+        const icon = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.42, 0),
+          new THREE.MeshBasicMaterial({ color: col, fog: false })
+        );
+        icon.position.y = 2.1;
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(0.65, 0.9, 28),
+          new THREE.MeshBasicMaterial({
+            color: col, transparent: true, opacity: 0.75,
+            side: THREE.DoubleSide, depthWrite: false
+          })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.y = 0.1;
+        grp.add(beam, icon, ring);
+        grp.position.set(marker.pos.x, marker.pos.y, marker.pos.z);
+        scene.add(grp);
+        v = { grp, icon, beam, ring };
+        markerVisuals.set(marker.id, v);
+      }
+      v.icon.position.y = 2.1 + Math.sin(time * 4.2) * 0.22;
+      v.icon.rotation.y = time * 3;
+      const ringScale = 1 + Math.sin(time * 5) * 0.16;
+      v.ring.scale.setScalar(ringScale);
+      (v.beam.material as THREE.MeshBasicMaterial).opacity = 0.32 + Math.sin(time * 5) * 0.12;
+    }
+    for (const [id, v] of markerVisuals.entries()) {
+      if (!seenMarkers.has(id)) {
+        scene.remove(v.grp);
+        disposeGroup(v.grp);
+        markerVisuals.delete(id);
+      }
+    }
+
+    // Story objective beam (only when the server sends a position).
+    const objPos = v3?.story?.objectivePos ?? v3?.story?.pos;
+    if (objPos && Number.isFinite(objPos.x) && Number.isFinite(objPos.z)) {
+      objectiveBeam.visible = true;
+      objectiveBeam.position.set(objPos.x, objPos.y ?? getTerrainHeight(objPos.x, objPos.z), objPos.z);
+      const diamond = objectiveBeam.userData.diamond as THREE.Mesh;
+      diamond.rotation.y = time * 2.4;
+      diamond.position.y = 3.2 + Math.sin(time * 2.6) * 0.3;
+      (objectiveBeam.userData.ring as THREE.Mesh).rotation.z = time * 1.1;
+    } else {
+      objectiveBeam.visible = false;
+    }
+  }
+
+
   return {
+    v3InstanceCounts,
     waterMesh,
     foliageGroups,
     shrineVisuals,

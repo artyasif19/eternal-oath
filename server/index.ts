@@ -9,6 +9,7 @@ import { Server, Socket } from 'socket.io';
 import {
   CharacterAppearance,
   CombatActionType,
+  DifficultyId,
   EmoteType,
   PlayerStats,
   WeaponId
@@ -16,6 +17,7 @@ import {
 import {
   GameRoom,
   sanitizeAppearance,
+  sanitizeDifficulty,
   sanitizeChatText,
   sanitizeMoveInput,
   sanitizePlayerToken
@@ -93,6 +95,7 @@ function makeSocketBuckets() {
     chat: new TokenBucket(5, 0.5),
     action: new TokenBucket(20, 10),
     ping: new TokenBucket(10, 2),
+    marker: new TokenBucket(10, 2),
     join: new TokenBucket(5, 5 / 60),
     total: new TokenBucket(180, 90)
   };
@@ -431,7 +434,7 @@ io.on('connection', (socket) => {
   const parseJoinPayload = (
     payload: unknown,
     ack?: JoinAck
-  ): { token: string; appearance: CharacterAppearance } | null => {
+  ): { token: string; appearance: CharacterAppearance; difficulty: DifficultyId } | null => {
     if (!isRecord(payload)) {
       ack?.({ ok: false, error: 'Malformed join request.', code: 'bad_payload' });
       return null;
@@ -445,7 +448,12 @@ io.on('connection', (socket) => {
       });
       return null;
     }
-    return { token, appearance: sanitizeAppearance(payload.appearance) };
+    return {
+      token,
+      appearance: sanitizeAppearance(payload.appearance),
+      // create_room difficulty sets the room; join_room ignores it.
+      difficulty: sanitizeDifficulty(payload.difficulty)
+    };
   };
 
   const joinRateOk = (ack?: JoinAck): boolean => {
@@ -481,7 +489,7 @@ io.on('connection', (socket) => {
         return;
       }
       const roomCode = generateRoomCode();
-      const room = new GameRoom(roomCode, io, store);
+      const room = new GameRoom(roomCode, io, store, undefined, parsed.difficulty);
       room.start();
       activeRooms.set(roomCode, room);
       const joined = room.joinPlayer(socket.id, parsed.token, parsed.appearance);
@@ -623,6 +631,95 @@ io.on('connection', (socket) => {
     safe((payload: unknown) => {
       if (!boundRoom || !isRecord(payload) || !allow('action')) return;
       boundRoom.handleAllocateStat(socket.id, payload.stat as keyof PlayerStats);
+    })
+  );
+
+  // --- Gameplay v3 events (all rate-limited like existing ones) ---
+  socket.on(
+    'set_difficulty',
+    safe((payload: unknown) => {
+      if (!boundRoom || !allow('action')) return;
+      boundRoom.handleSetDifficulty(socket.id, isRecord(payload) ? payload.difficulty : payload);
+    })
+  );
+
+  socket.on(
+    'bond_heal',
+    safe(() => {
+      if (!boundRoom || !allow('combat')) return;
+      boundRoom.handleBondHeal(socket.id);
+    })
+  );
+
+  socket.on(
+    'ping_marker',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('marker')) return;
+      boundRoom.handlePingMarker(socket.id, payload.kind, payload.pos);
+    })
+  );
+
+  socket.on(
+    'quick_chat',
+    safe((payload: unknown) => {
+      if (!boundRoom || !allow('chat')) return;
+      boundRoom.handleQuickChat(socket.id, isRecord(payload) ? payload.keyword : payload);
+    })
+  );
+
+  socket.on(
+    'puzzle_interact',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('interact')) return;
+      boundRoom.handlePuzzleInteract(socket.id, payload.puzzleId, payload.nodeId);
+    })
+  );
+
+  socket.on(
+    'shop_buy',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('action')) return;
+      boundRoom.handleShopBuy(socket.id, payload.itemId);
+    })
+  );
+
+  socket.on(
+    'shrine_rest',
+    safe(() => {
+      if (!boundRoom || !allow('interact')) return;
+      boundRoom.handleShrineRest(socket.id);
+    })
+  );
+
+  socket.on(
+    'shrine_travel',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('action')) return;
+      boundRoom.handleShrineTravel(socket.id, payload.shrineId);
+    })
+  );
+
+  socket.on(
+    'boss_rematch',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('action')) return;
+      boundRoom.handleBossRematch(socket.id, payload.bossId);
+    })
+  );
+
+  socket.on(
+    'change_character',
+    safe((payload: unknown) => {
+      if (!boundRoom || !isRecord(payload) || !allow('action')) return;
+      boundRoom.handleChangeCharacter(socket.id, payload.appearance, payload.classId);
+    })
+  );
+
+  socket.on(
+    'set_emblem',
+    safe((payload: unknown) => {
+      if (!boundRoom || !allow('action')) return;
+      boundRoom.handleSetEmblem(socket.id, isRecord(payload) ? payload.emblemId : payload);
     })
   );
 

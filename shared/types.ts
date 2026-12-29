@@ -2,6 +2,10 @@ export type Gender = 'male' | 'female';
 
 export type ClassId = 'knight' | 'warrior' | 'mage' | 'assassin';
 
+export type DifficultyId = 'easy' | 'normal' | 'hard' | 'nightmare';
+
+export type StatusEffectKind = 'burn' | 'frost' | 'poison';
+
 export type BodyBuild = 'slender' | 'balanced' | 'broad';
 
 export type LootRarity = 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary';
@@ -65,7 +69,9 @@ export type BossId =
   | 'ashen_warden'
   | 'hollow_beast'
   | 'queen_of_shadows'
-  | 'fallen_king';
+  | 'fallen_king'
+  | 'thornmother'
+  | 'drowned_choirmaster';
 
 export type AnimState =
   | 'idle'
@@ -90,7 +96,13 @@ export type AnimState =
   | 'reviving'
   | 'emote_wave'
   | 'emote_sit'
-  | 'emote_point';
+  | 'emote_point'
+  | 'drink'
+  | 'hurt'
+  | 'parry_success'
+  | 'boss_phase'
+  | 'emote_bow'
+  | 'emote_cheer';
 
 export type WeatherType =
   | 'sunny'
@@ -138,6 +150,8 @@ export interface CharacterAppearance {
   classId: ClassId;
   startingWeapon?: WeaponId;
   startingShield?: ShieldId;
+  /** Emblem id ('oath'|'knight'|'warrior'|'mage'|'assassin'|'dragon'). Sanitized server-side. */
+  emblemId?: string;
 }
 
 export interface PlayerStats {
@@ -200,6 +214,17 @@ export interface PlayerState {
   dead: boolean;
   lastShrineId: string;
   pingMs: number;
+  // --- Gameplay v3 (optional for old saves/clients; server always sets) ---
+  flasks?: number;
+  maxFlasks?: number;
+  exhausted?: boolean;
+  emblemId?: string;
+  ownedEmblems?: string[];
+  flaskUpgrades?: number;
+  characterChangeCredit?: boolean;
+  statusEffects?: Array<{ kind: StatusEffectKind; remaining: number }>;
+  characterChangeCooldown?: number;
+  drinkTimer?: number;
 }
 
 export type EnemyAIState =
@@ -270,6 +295,11 @@ export interface BossState {
   targetPlayerId: string | null;
   introShown: boolean;
   defeated: boolean;
+  // --- Gameplay v3 ---
+  respawnTimer?: number;
+  rematchLevel?: number;
+  enraged?: boolean;
+  firstKillDone?: boolean;
 }
 
 export interface ShrineState {
@@ -365,7 +395,18 @@ export interface WorldEventPacket {
     | 'critical_hit'
     | 'lore_discovered'
     | 'knockback'
-    | 'toast';
+    | 'toast'
+    | 'bond_heal'
+    | 'flask_used'
+    | 'puzzle_progress'
+    | 'puzzle_solved'
+    | 'boss_respawn'
+    | 'story_beat'
+    | 'shop_purchase'
+    | 'marker'
+    | 'quick_chat'
+    | 'character_changed'
+    | 'difficulty_changed';
   pos?: Vec3;
   targetId?: string;
   value?: number;
@@ -374,6 +415,51 @@ export interface WorldEventPacket {
   isHeal?: boolean;
   title?: string;
   message?: string;
+  /** Perfect-parry slow-motion cue for the client. */
+  slowMo?: boolean;
+}
+
+export interface PuzzleNodeState {
+  id: string;
+  label: string;
+  pos: Vec3;
+  active: boolean;
+}
+
+export interface PuzzleState {
+  id: string;
+  name: string;
+  region: RegionId;
+  hint: string;
+  solved: boolean;
+  progress: number;
+  nodes: PuzzleNodeState[];
+  rewardLabel: string;
+}
+
+export interface MarkerState {
+  id: string;
+  playerId: string;
+  kind: 'danger' | 'loot' | 'here' | 'boss';
+  pos: Vec3;
+  expiresAt: number;
+}
+
+export interface StoryState {
+  chapter: number;
+  chapterTitle: string;
+  objectiveId: string;
+  objectiveText: string;
+  objectiveHint?: string;
+  completed: string[];
+  journal: Array<{ id: string; title: string; text: string }>;
+}
+
+export interface BondHealState {
+  charge: number; // 0..100
+  maxCharge: number;
+  cooldown: number;
+  ready: boolean;
 }
 
 export interface RoomSnapshot {
@@ -389,6 +475,12 @@ export interface RoomSnapshot {
   coopDoors: CoopDoorState[];
   traps: TrapState[];
   projectiles: ProjectileState[];
+  // --- Gameplay v3 (client must default when absent) ---
+  difficulty?: DifficultyId;
+  bondHeal?: BondHealState;
+  puzzles?: PuzzleState[];
+  markers?: MarkerState[];
+  story?: StoryState;
 }
 
 export interface PlayerMoveInput {
@@ -408,7 +500,9 @@ export type CombatActionType =
   | 'dodge'
   | 'special_ability'
   | 'use_potion'
+  | 'use_flask'
+  | 'bond_heal'
   | 'eternal_bond'
   | 'cycle_weapon';
 
-export type EmoteType = 'wave' | 'sit' | 'point';
+export type EmoteType = 'wave' | 'sit' | 'point' | 'bow' | 'cheer';

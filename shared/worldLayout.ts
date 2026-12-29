@@ -6,6 +6,7 @@ import {
   CoopDoorState,
   EnemyState,
   EnemyType,
+  PuzzleState,
   RegionId,
   ShrineState,
   TrapState,
@@ -78,7 +79,8 @@ export function getTerrainHeight(x: number, z: number): number {
       Math.sin((x + z) * 0.03) * 0.8;
     // Flatten Boss 2 arena at (146, 42)
     const distB2 = Math.hypot(x - 146, z - 42);
-    const arenaFlat = smoothstep(16, 28, distB2);
+    const distThorn = Math.hypot(x - 88, z - 64);
+    const arenaFlat = Math.min(smoothstep(16, 28, distB2), smoothstep(13, 24, distThorn));
     h += blend * undulation * arenaFlat;
   }
 
@@ -581,7 +583,11 @@ export function createInitialBosses(): BossState[] {
     { id: 'ashen_warden', region: 'forgotten_kingdom', x: 0, z: -122, radius: 21 },
     { id: 'hollow_beast', region: 'whispering_forest', x: 146, z: 42, radius: 22 },
     { id: 'queen_of_shadows', region: 'sunken_ruins', x: -100, z: -88, radius: 20 },
-    { id: 'fallen_king', region: 'sunken_ruins', x: -150, z: -142, radius: 24 }
+    { id: 'fallen_king', region: 'sunken_ruins', x: -150, z: -142, radius: 24 },
+    // v3 bosses in existing regions: Thornmother SE Whispering Forest,
+    // Drowned Choirmaster southern Sunken Ruins.
+    { id: 'thornmother', region: 'whispering_forest', x: 88, z: 64, radius: 17 },
+    { id: 'drowned_choirmaster', region: 'sunken_ruins', x: -92, z: -124, radius: 18 }
   ];
 
   return locs.map((b) => {
@@ -606,7 +612,59 @@ export function createInitialBosses(): BossState[] {
       currentAttack: 'sweep',
       targetPlayerId: null,
       introShown: false,
-      defeated: false
+      defeated: false,
+      respawnTimer: 0,
+      rematchLevel: 0,
+      enraged: false,
+      firstKillDone: false
     };
   });
+}
+
+
+/** Correct node order per puzzle (server-only logic reads this; the hint
+ *  shown to players describes the same order in lore terms). */
+export const PUZZLE_ORDER: Record<string, string[]> = {
+  puzzle_runes: ['rune_ember', 'rune_moon', 'rune_thorn', 'rune_crown'],
+  puzzle_braziers: ['brazier_dawn', 'brazier_tide', 'brazier_abyss']
+};
+
+export function createInitialPuzzles(): PuzzleState[] {
+  const node = (id: string, label: string, x: number, z: number) => ({
+    id,
+    label,
+    pos: { x, y: getTerrainHeight(x, z), z },
+    active: false
+  });
+  return [
+    {
+      id: 'puzzle_runes',
+      name: 'Runes of the Fallen Court',
+      region: 'forgotten_kingdom',
+      hint: 'Castle courtyard rune stones: wake Ember first, then Moon, then Thorn, and Crown last. A wrong stone forgets all.',
+      solved: false,
+      progress: 0,
+      nodes: [
+        node('rune_ember', 'Ember Rune', -14, -70),
+        node('rune_moon', 'Moon Rune', 14, -70),
+        node('rune_thorn', 'Thorn Rune', -14, -88),
+        node('rune_crown', 'Crown Rune', 14, -88)
+      ],
+      rewardLabel: '300 Gold + 2 Ember Shards'
+    },
+    {
+      id: 'puzzle_braziers',
+      name: 'Braziers of the Drowned Choir',
+      region: 'sunken_ruins',
+      hint: 'Sunken Ruins braziers: light Dawn, then Tide, then Abyss. A wrong flame drowns the rest.',
+      solved: false,
+      progress: 0,
+      nodes: [
+        node('brazier_dawn', 'Dawn Brazier', -76, -84),
+        node('brazier_tide', 'Tide Brazier', -84, -102),
+        node('brazier_abyss', 'Abyss Brazier', -64, -96)
+      ],
+      rewardLabel: '350 Gold + 2 Ember Shards'
+    }
+  ];
 }

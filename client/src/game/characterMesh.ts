@@ -43,6 +43,18 @@ export interface HumanoidRig {
   currentWeaponId?: WeaponId;
   currentShieldId?: ShieldId;
   currentHelmetId?: HelmetId;
+  /** v3: emblem currently decaled on shield/sword (see equipRigGear). */
+  currentEmblemId?: string;
+  classId?: string;
+  /** Flask prop shown while animState==='drink'. */
+  flaskProp?: THREE.Group;
+  /** Translucent shell tinted by status effect / exhaustion. */
+  statusShell?: THREE.Mesh;
+  /** Model materials with rest colours, for status/exhausted tinting. */
+  tintMats?: Array<{ mat: THREE.MeshStandardMaterial; color: number; emissive: number; emissiveIntensity: number }>;
+  /** Smoothed procedural pose offsets (combo/dodge/drink/flinch). */
+  poseYaw?: number;
+  poseRoll?: number;
   // --- additive presentation state (optional; older callers ignore) ---
   /** Second, delayed weapon-trail arc for combo/heavy swings. */
   trailArc?: THREE.Mesh;
@@ -73,6 +85,10 @@ export interface HumanoidAnimOptions {
   guardFlash?: number;
   /** 0..1 i-frame shell strength (server iFrames or predicted dodge). */
   iframeStrength?: number;
+  /** v3: server exhausted flag (0 stamina until 30%): grey desaturate + droop. */
+  exhausted?: boolean;
+  /** v3: strongest active status effect kind, for body tint. */
+  statusKind?: 'burn' | 'frost' | 'poison' | null;
 }
 
 type ExtendedAppearance = CharacterAppearance & {
@@ -92,9 +108,10 @@ function selectCharacterModelKey(appearance: CharacterAppearance): ModelKey {
     if (appearance.classId === 'knight') return 'char_q_woman_soldier';
     return 'char_q_woman_med';
   }
-  // Male Protagonists: King model brings sculpted beard & regal cloak;
-  // Adventurer exposes detailed hair, eyes, and face cleanly for Knight/Mage/Assassin
-  if (appearance.classId === 'warrior' || (appearance.facialHair && appearance.facialHair > 0)) {
+  // Male: King model brings a sculpted beard & regal cloak, so it is used
+  // ONLY when facial hair is actually chosen. (Bug fix v3: warriors with
+  // facialHair 0 = Clean Shaven were forced onto the bearded King model.)
+  if (appearance.facialHair && appearance.facialHair > 0) {
     return 'char_q_man_king';
   }
   return 'char_q_man_adv';
@@ -159,6 +176,10 @@ function applyAppearanceToMaterials(model: THREE.Object3D, appearance: ExtendedA
         m.metalness = 0;
       } else if (cat === 'hair') {
         m.color.copy(hairCol);
+        // Clean Shaven (facialHair 0): any baked beard primitive reads as skin.
+        if (n.includes('beard') && !(appearance.facialHair && appearance.facialHair > 0)) {
+          m.color.copy(skinCol);
+        }
         // Shaved Sides: blend the cap toward skin so it reads as stubble.
         if (hairStyle === 7) m.color.lerp(skinCol, 0.5);
         // Modelled GLB hair (12-15) has a brown texture tinted toward the
@@ -546,6 +567,131 @@ function attachModelToBone(
   slot.add(child);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* v3 Emblems: procedural canvas sigils decaled on shield + sword      */
+/* ------------------------------------------------------------------ */
+
+export const EMBLEM_IDS = ['oath', 'knight', 'warrior', 'mage', 'assassin', 'dragon'] as const;
+const EMBLEM_STYLE: Record<string, { bg: string; ring: string; fg: string }> = {
+  oath: { bg: '#2a2118', ring: '#e8c877', fg: '#f5d98b' },
+  knight: { bg: '#1d2735', ring: '#cbd5e1', fg: '#e2e8f0' },
+  warrior: { bg: '#331a16', ring: '#e07b39', fg: '#fb923c' },
+  mage: { bg: '#221a38', ring: '#a78bfa', fg: '#c4b5fd' },
+  assassin: { bg: '#101820', ring: '#5fae9d', fg: '#99f6e4' },
+  dragon: { bg: '#2b1014', ring: '#c0392b', fg: '#f87171' }
+};
+const CLASS_DEFAULT_EMBLEM: Record<string, string> = {
+  knight: 'knight', warrior: 'warrior', mage: 'mage', assassin: 'assassin'
+};
+export function resolveEmblemId(emblemId: unknown, classId?: string): string {
+  if (typeof emblemId === 'string' && (EMBLEM_IDS as readonly string[]).includes(emblemId)) return emblemId;
+  // Numeric ids 0..5 are also accepted defensively.
+  const n = typeof emblemId === 'number' ? emblemId : Number(emblemId);
+  if (Number.isFinite(n) && EMBLEM_IDS[Math.floor(n)]) return EMBLEM_IDS[Math.floor(n)];
+  return CLASS_DEFAULT_EMBLEM[classId || ''] || 'oath';
+}
+
+const emblemTexCache = new Map<string, THREE.CanvasTexture>();
+function emblemTexture(id: string): THREE.CanvasTexture {
+  const cached = emblemTexCache.get(id);
+  if (cached) return cached;
+  const st = EMBLEM_STYLE[id] || EMBLEM_STYLE.oath;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size; canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const c = size / 2;
+  // Shield-shaped field.
+  ctx.beginPath();
+  ctx.moveTo(c, 14); ctx.lineTo(size - 34, 44); ctx.lineTo(size - 34, 128);
+  ctx.quadraticCurveTo(size - 34, 196, c, size - 14);
+  ctx.quadraticCurveTo(34, 196, 34, 128); ctx.lineTo(34, 44); ctx.closePath();
+  ctx.fillStyle = st.bg; ctx.fill();
+  ctx.lineWidth = 10; ctx.strokeStyle = st.ring; ctx.stroke();
+  ctx.beginPath(); ctx.arc(c, c - 6, 76, 0, Math.PI * 2);
+  ctx.lineWidth = 5; ctx.strokeStyle = st.ring; ctx.globalAlpha = 0.75; ctx.stroke();
+  ctx.globalAlpha = 1; ctx.fillStyle = st.fg; ctx.strokeStyle = st.fg;
+  const sword = (x: number, y: number, len: number, w: number) => {
+    ctx.beginPath();
+    ctx.moveTo(x, y - len / 2); ctx.lineTo(x + w, y - len / 2 + 22);
+    ctx.lineTo(x + w * 0.55, y + len / 2 - 16); ctx.lineTo(x - w * 0.55, y + len / 2 - 16);
+    ctx.lineTo(x - w, y - len / 2 + 22); ctx.closePath(); ctx.fill();
+    ctx.fillRect(x - 30, y + len / 2 - 18, 60, 9);       // crossguard
+    ctx.fillRect(x - 5, y + len / 2 - 9, 10, 24);        // grip
+    ctx.beginPath(); ctx.arc(x, y + len / 2 + 20, 8, 0, Math.PI * 2); ctx.fill();
+  };
+  if (id === 'oath') {
+    sword(c, c - 12, 138, 13);
+    ctx.beginPath(); ctx.arc(c, 58, 13, 0, Math.PI * 2); ctx.fill(); // oath star
+  } else if (id === 'knight') {
+    ctx.fillRect(c - 13, 52, 26, 140); ctx.fillRect(c - 46, 92, 92, 26); // cross
+  } else if (id === 'warrior') {
+    // Crossed axes.
+    for (const dir of [-1, 1]) {
+      ctx.save(); ctx.translate(c, c); ctx.rotate(dir * 0.62);
+      ctx.fillRect(-5, -62, 10, 132);
+      ctx.beginPath(); ctx.moveTo(0, -66); ctx.quadraticCurveTo(dir * 52, -52, dir * 46, -6);
+      ctx.quadraticCurveTo(dir * 20, -22, 0, -18); ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+  } else if (id === 'mage') {
+    // Eight-point star + orb.
+    ctx.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 - Math.PI / 2;
+      const r = i % 2 === 0 ? 72 : 26;
+      const x = c + Math.cos(a) * r, y = c - 8 + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(c, c - 8, 17, 0, Math.PI * 2);
+    ctx.fillStyle = st.bg; ctx.fill();
+  } else if (id === 'assassin') {
+    // Crescent + dagger.
+    ctx.beginPath(); ctx.arc(c - 8, c - 10, 58, Math.PI * 0.35, Math.PI * 1.65); ctx.lineWidth = 17; ctx.stroke();
+    sword(c + 30, c - 4, 104, 10);
+  } else {
+    // Dragon: horned head silhouette from arcs/spikes + wing sweeps.
+    ctx.beginPath();
+    ctx.moveTo(c, 58); ctx.lineTo(c + 26, 96); ctx.lineTo(c + 58, 84); ctx.lineTo(c + 40, 122);
+    ctx.lineTo(c + 66, 150); ctx.lineTo(c + 28, 146); ctx.lineTo(c + 16, 196); ctx.lineTo(c, 164);
+    ctx.lineTo(c - 16, 196); ctx.lineTo(c - 28, 146); ctx.lineTo(c - 66, 150); ctx.lineTo(c - 40, 122);
+    ctx.lineTo(c - 58, 84); ctx.lineTo(c - 26, 96); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = st.bg;
+    for (const dir of [-1, 1]) { ctx.beginPath(); ctx.arc(c + dir * 17, 112, 6, 0, Math.PI * 2); ctx.fill(); }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  emblemTexCache.set(id, tex);
+  return tex;
+}
+
+/** Decal plane parented to a weapon slot; sizes/offsets are in metres
+ *  (compensated for the hand bone's world scale, like attachModelToBone). */
+function addEmblemDecal(
+  slot: THREE.Group, emblemId: string,
+  w: number, h: number, pos: THREE.Vector3, rot: THREE.Euler
+) {
+  slot.updateMatrixWorld(true);
+  const ws = new THREE.Vector3();
+  slot.getWorldScale(ws);
+  const inv = ws.x > 0.001 ? 1 / ws.x : 1;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshStandardMaterial({
+      map: emblemTexture(emblemId), transparent: true, roughness: 0.42, metalness: 0.25,
+      polygonOffset: true, polygonOffsetFactor: -2, side: THREE.DoubleSide
+    })
+  );
+  mesh.name = 'emblem-decal';
+  mesh.position.copy(pos).multiplyScalar(inv);
+  mesh.rotation.copy(rot);
+  mesh.scale.setScalar(inv);
+  mesh.renderOrder = 2;
+  slot.add(mesh);
+}
+
 export function createCharacterRig(appearanceIn: CharacterAppearance): HumanoidRig {
   const appearance = appearanceIn as ExtendedAppearance;
   const root = new THREE.Group();
@@ -703,25 +849,17 @@ export function createCharacterRig(appearanceIn: CharacterAppearance): HumanoidR
   const mixer = new THREE.AnimationMixer(modelRoot);
   const clips = assetManager.getRetargetedHumanClips(modelKey);
   const actions: Partial<Record<AnimState, THREE.AnimationAction>> = {};
-  const oneShotStates = new Set<AnimState>([
-    'attack1',
-    'attack2',
-    'attack3',
-    'heavy',
-    'charged',
-    'special',
-    'parry',
-    'dodge',
-    'jump',
-    'cast',
-    'hit',
-    'dead'
+  const oneShotStates = new Set<string>([
+    'attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special',
+    'parry', 'dodge', 'jump', 'cast', 'hit', 'dead',
+    // v3 states (clips mapped in assetLoader; procedural pose layered on top)
+    'drink', 'hurt', 'parry_success', 'boss_phase', 'emote_bow'
   ]);
 
   for (const [stateKey, clip] of Object.entries(clips) as Array<[AnimState, THREE.AnimationClip | undefined]>) {
     if (!clip) continue;
     const action = mixer.clipAction(clip);
-    if (oneShotStates.has(stateKey)) {
+    if (oneShotStates.has(stateKey as string)) {
       action.setLoop(THREE.LoopOnce, 1);
       action.clampWhenFinished = stateKey === 'dead';
     } else {
@@ -811,12 +949,74 @@ export function createCharacterRig(appearanceIn: CharacterAppearance): HumanoidR
   guardRing.visible = false;
   root.add(guardRing);
 
+  // v3 flask prop (root-anchored; raised to the mouth during 'drink').
+  const flaskProp = new THREE.Group();
+  const flaskBody = new THREE.Mesh(
+    new THREE.SphereGeometry(0.085, 14, 10),
+    new THREE.MeshStandardMaterial({
+      color: '#7f1d1d', emissive: '#dc2626', emissiveIntensity: 0.55,
+      roughness: 0.25, metalness: 0.1, transparent: true, opacity: 0.92
+    })
+  );
+  flaskBody.scale.set(1, 1.25, 1);
+  const flaskNeck = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.028, 0.04, 0.1, 10),
+    new THREE.MeshStandardMaterial({ color: '#b08d4f', roughness: 0.35, metalness: 0.8 })
+  );
+  flaskNeck.position.y = 0.13;
+  flaskProp.add(flaskBody, flaskNeck);
+  flaskProp.position.set(0.3, 0.95, 0.25);
+  flaskProp.visible = false;
+  root.add(flaskProp);
+
+  // v3 status/exhausted shell (tinted in updateHumanoidAnimation).
+  const statusShell = new THREE.Mesh(
+    new THREE.SphereGeometry(0.92, 18, 12),
+    new THREE.MeshBasicMaterial({
+      color: '#9ca3af', transparent: true, opacity: 0, side: THREE.DoubleSide,
+      depthWrite: false, blending: THREE.AdditiveBlending
+    })
+  );
+  statusShell.position.y = 1.0;
+  statusShell.scale.y = 1.22;
+  statusShell.visible = false;
+  root.add(statusShell);
+
+  // Rest colours of the model's own (cloned) materials for tinting.
+  // Collected before gear equip so shared weapon templates are excluded.
+  const tintMats: NonNullable<HumanoidRig['tintMats']> = [];
+  const seenMat = new Set<THREE.Material>();
+  modelRoot.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const m of mats) {
+      const std = m as THREE.MeshStandardMaterial;
+      if (!std || !std.color || seenMat.has(std)) continue;
+      seenMat.add(std);
+      tintMats.push({
+        mat: std, color: std.color.getHex(),
+        emissive: std.emissive ? std.emissive.getHex() : 0,
+        emissiveIntensity: std.emissiveIntensity || 0
+      });
+    }
+  });
+
   return {
     root,
     modelRoot,
     mixer,
     actions,
     currentAnim: 'idle',
+    classId: appearance.classId,
+    currentEmblemId: resolveEmblemId(
+      (appearance as ExtendedAppearance & { emblemId?: string }).emblemId, appearance.classId
+    ),
+    flaskProp,
+    statusShell,
+    tintMats,
+    poseYaw: 0,
+    poseRoll: 0,
     rightHandBone,
     leftHandBone,
     headBone,
@@ -840,22 +1040,29 @@ export function equipRigGear(
   rig: HumanoidRig,
   weaponId: WeaponId,
   shieldId: ShieldId = 'none',
-  helmetId: HelmetId = 'none'
+  helmetId: HelmetId = 'none',
+  emblemId?: string
 ) {
+  const resolvedEmblem = resolveEmblemId(emblemId ?? rig.currentEmblemId, rig.classId);
   const weaponChanged = rig.currentWeaponId !== weaponId;
   const shieldChanged = rig.currentShieldId !== shieldId;
   const helmetChanged = rig.currentHelmetId !== helmetId;
+  const emblemChanged = rig.currentEmblemId !== resolvedEmblem;
 
-  if (weaponChanged || shieldChanged) {
+  if (weaponChanged || shieldChanged || emblemChanged) {
     rig.currentWeaponId = weaponId;
     rig.currentShieldId = shieldId;
+    rig.currentEmblemId = resolvedEmblem;
 
     while (rig.leftWeaponSlot.children.length > 0) {
       rig.leftWeaponSlot.remove(rig.leftWeaponSlot.children[0]);
     }
 
-    const forwardRot = new THREE.Euler(Math.PI / 2, 0, 0);
-    const wepOffset = new THREE.Vector3(0, 0.05, 0);
+    // Grip fix (v3): the old pure X-rotation left blades splayed outward
+    // from the fist; a slight inward yaw/roll seats the grip in the palm
+    // and aligns the blade flat with the forearm.
+    const forwardRot = new THREE.Euler(Math.PI / 2, -0.1, 0.07);
+    const wepOffset = new THREE.Vector3(0, 0.02, 0.03);
 
     if (weaponId === 'longsword') {
       attachModelToBone(rig.rightWeaponSlot, 'wep_sword', 1.15, forwardRot, wepOffset);
@@ -900,13 +1107,38 @@ export function equipRigGear(
           : shieldId === 'tower_shield'
           ? 'wep_shield_tower'
           : 'wep_shield';
-      const shSize = shieldId === 'tower_shield' ? 0.92 : 0.72;
+      // Shield scale fix (v3): 0.72/0.92m read as a door on the forearm.
+      const shSize = shieldId === 'tower_shield' ? 0.74 : 0.56;
       attachModelToBone(
         rig.leftWeaponSlot,
         shKey,
         shSize,
         new THREE.Euler(0, Math.PI / 2, 0),
-        new THREE.Vector3(0.06, 0, 0)
+        new THREE.Vector3(0.05, -0.02, 0)
+      );
+      // Emblem decal on the shield front (+x face of the left slot).
+      addEmblemDecal(
+        rig.leftWeaponSlot, resolvedEmblem,
+        shSize * 0.62, shSize * 0.62,
+        new THREE.Vector3(0.14, -0.01, 0),
+        new THREE.Euler(0, Math.PI / 2, 0)
+      );
+    }
+
+    // Emblem decal along the blade flat of sword-like weapons. Blade runs
+    // +z in slot space after forwardRot; its flat faces +y, so the decal
+    // lies flat, elongated along the blade, just above the surface.
+    const bladeLen: Partial<Record<WeaponId, number>> = {
+      longsword: 1.15, katana: 1.25, greatsword: 1.6, moonlit_blade: 1.28,
+      oathrune_sword: 1.25, miracle_blade: 1.35, emberfang_dagger: 0.62
+    };
+    const bl = bladeLen[weaponId];
+    if (bl) {
+      addEmblemDecal(
+        rig.rightWeaponSlot, resolvedEmblem,
+        Math.min(0.17, bl * 0.16), bl * 0.42,
+        new THREE.Vector3(0, 0.045, bl * 0.52),
+        new THREE.Euler(-Math.PI / 2, 0, Math.PI)
       );
     }
 
@@ -937,40 +1169,49 @@ export function equipRigWeapon(rig: HumanoidRig, weaponId: WeaponId) {
   equipRigGear(rig, weaponId, rig.currentShieldId || 'none', rig.currentHelmetId || 'none');
 }
 
-const ATTACK_STATES = new Set<AnimState>(['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special']);
-const LOCOMOTION_STATES = new Set<AnimState>(['walk', 'run', 'sprint', 'block']);
+const ATTACK_STATES = new Set<string>(['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special']);
+const LOCOMOTION_STATES = new Set<string>(['walk', 'run', 'sprint', 'block']);
 // Ground speed each locomotion clip reads naturally at (m/s). Server
 // speeds: block 3.2, run 6.1, sprint 9.4 — clip rate scales from these
 // nominals so stride length tracks actual velocity (no ground sliding).
-const CLIP_NOMINAL_SPEED: Partial<Record<AnimState, number>> = {
-  walk: 2.4,
-  run: 5.4,
-  sprint: 7.6,
-  block: 2.6
+// v3 BALANCE mirror: walk(normal move) 4.4 m/s, sprint 6.6 m/s.
+const CLIP_NOMINAL_SPEED: Partial<Record<string, number>> = {
+  walk: 2.2,
+  run: 4.4,
+  sprint: 6.6,
+  block: 2.4
+};
+
+/** v3 anim states -> fallback clip if the dedicated clip is absent. */
+const ANIM_FALLBACK: Record<string, string> = {
+  drink: 'reviving', hurt: 'hit', parry_success: 'parry',
+  boss_phase: 'special', emote_bow: 'reviving', emote_cheer: 'emote_wave'
 };
 
 export function updateHumanoidAnimation(
   rig: HumanoidRig,
-  animState: AnimState,
+  animStateIn: AnimState | string,
   dt: number,
   animTimer: number,
   opts: HumanoidAnimOptions = {}
 ) {
+  const animState = animStateIn as string;
   rig.animClock = (rig.animClock || 0) + dt;
   const speed = typeof opts.speed === 'number' && Number.isFinite(opts.speed) ? Math.abs(opts.speed) : null;
 
   // Pick the locomotion clip that matches actual speed: a slow strafe
   // while blocking walks, a full run runs — even though the server only
   // reports run/sprint/block. (Presentation only; server owns motion.)
-  let desired: AnimState = animState;
+  let desired: string = animState;
   if (speed !== null && (animState === 'run' || animState === 'sprint' || animState === 'walk')) {
     if (speed < 0.35) desired = 'idle';
-    else if (speed < 3.7 && rig.actions.walk) desired = 'walk';
-    else if (speed < 7.6) desired = 'run';
+    else if (speed < 2.8 && rig.actions.walk) desired = 'walk';
+    else if (speed < 5.9) desired = 'run';
     else desired = rig.actions.sprint ? 'sprint' : 'run';
   }
-
-  const nextState: AnimState = rig.actions[desired] ? desired : 'idle';
+  const actions = rig.actions as Partial<Record<string, THREE.AnimationAction>>;
+  if (!actions[desired] && ANIM_FALLBACK[desired]) desired = ANIM_FALLBACK[desired];
+  const nextState = (actions[desired] ? desired : 'idle') as AnimState;
   if (rig.currentAnim !== nextState) {
     const prevAction = rig.currentAnim ? rig.actions[rig.currentAnim] : undefined;
     const nextAction = rig.actions[nextState];
@@ -982,14 +1223,19 @@ export function updateHumanoidAnimation(
       else if (nextState === 'heavy' || nextState === 'charged' || nextState === 'special')
         nextAction.setEffectiveTimeScale(1.35);
       else if (nextState === 'dodge') nextAction.setEffectiveTimeScale(1.45);
-      else if (nextState === 'parry') nextAction.setEffectiveTimeScale(1.6);
-      else if (nextState === 'hit') nextAction.setEffectiveTimeScale(1.4);
+      else if ((nextState as string) === 'parry' || (nextState as string) === 'parry_success')
+        nextAction.setEffectiveTimeScale(1.6);
+      else if ((nextState as string) === 'hit' || (nextState as string) === 'hurt')
+        nextAction.setEffectiveTimeScale(1.4);
+      else if ((nextState as string) === 'drink') nextAction.setEffectiveTimeScale(0.85);
       else nextAction.setEffectiveTimeScale(1.0);
 
       nextAction.play();
       if (prevAction && prevAction !== nextAction) {
         const fade =
-          nextState === 'dodge' || nextState === 'hit' || nextState === 'parry'
+          nextState === 'dodge' || (nextState as string) === 'hit' ||
+          (nextState as string) === 'hurt' || (nextState as string) === 'parry' ||
+          (nextState as string) === 'parry_success'
             ? 0.06
             : ATTACK_STATES.has(nextState)
             ? 0.09
@@ -1026,12 +1272,117 @@ export function updateHumanoidAnimation(
   const leanRate = 1 - Math.exp(-dt * 9);
   rig.leanX = (rig.leanX || 0) + (leanF - (rig.leanX || 0)) * leanRate;
   rig.leanZ = (rig.leanZ || 0) + (leanS - (rig.leanZ || 0)) * leanRate;
-  rig.modelRoot.rotation.x = rig.leanX;
-  rig.modelRoot.rotation.z = -rig.leanZ; // +leanSide = toward character left
+
+  /* v3 procedural pose layer (distinct combo/dodge/drink/flinch poses
+     on top of the retargeted clips; phase from the server animTimer). */
+  const phaseOf = (total: number) => THREE.MathUtils.clamp(1 - animTimer / total, 0, 1);
+  let poseYaw = 0;
+  let poseRoll = 0;
+  let posePitch = 0;
+  let rollSpin = 0; // full-body dodge roll, radians
+  if (animState === 'attack1') {
+    const ph = phaseOf(0.42); poseYaw = Math.sin(ph * Math.PI) * 0.55; posePitch = Math.sin(ph * Math.PI) * 0.12;
+  } else if (animState === 'attack2') {
+    const ph = phaseOf(0.42); poseYaw = -Math.sin(ph * Math.PI) * 0.7; poseRoll = Math.sin(ph * Math.PI) * 0.14;
+  } else if (animState === 'attack3') {
+    const ph = phaseOf(0.48); posePitch = Math.sin(ph * Math.PI) * 0.34; poseYaw = Math.sin(ph * Math.PI * 2) * 0.2;
+  } else if (animState === 'heavy' || animState === 'charged') {
+    const ph = phaseOf(0.68); posePitch = Math.sin(ph * Math.PI) * 0.3; poseYaw = Math.sin(ph * Math.PI) * 0.35;
+  } else if (animState === 'special' || animState === 'boss_phase') {
+    poseYaw = phaseOf(0.8) * Math.PI * 2; posePitch = 0.08;
+  } else if (animState === 'dodge') {
+    const ph = phaseOf(0.5);
+    rollSpin = ph * Math.PI * 2; // full forward roll, not a slide
+    posePitch = Math.sin(ph * Math.PI) * 0.1;
+  } else if (animState === 'drink') {
+    const ph = phaseOf(1.1);
+    posePitch = -Math.sin(Math.min(1, ph * 1.15) * Math.PI) * 0.22; // head/arm raise, tilt back
+    poseYaw = -0.18;
+  } else if (animState === 'hurt' || animState === 'hit') {
+    const ph = phaseOf(0.35);
+    posePitch = -Math.sin(ph * Math.PI) * 0.26; // flinch back
+    poseRoll = Math.sin(ph * Math.PI * 3) * 0.08 * (1 - ph);
+  } else if (animState === 'parry_success' || animState === 'parry') {
+    const ph = phaseOf(0.5);
+    posePitch = Math.sin(ph * Math.PI) * 0.16; poseYaw = Math.sin(ph * Math.PI) * 0.3;
+  } else if (animState === 'block') {
+    poseYaw = 0.22; posePitch = 0.07; // shield-side brace
+  } else if (animState === 'dead' && !actions.dead) {
+    posePitch = -phaseOf(0.9) * Math.PI * 0.48; // death fall (no clip fallback)
+  }
+  const poseRate = animState === 'dodge' || animState === 'special' ? 1 : 1 - Math.exp(-dt * 16);
+  rig.poseYaw = (rig.poseYaw || 0) + (poseYaw - (rig.poseYaw || 0)) * poseRate;
+  rig.poseRoll = (rig.poseRoll || 0) + (poseRoll - (rig.poseRoll || 0)) * poseRate;
+  rig.modelRoot.rotation.x = rig.leanX + posePitch + rollSpin;
+  rig.modelRoot.rotation.y = rig.poseYaw;
+  rig.modelRoot.rotation.z = -rig.leanZ + rig.poseRoll; // +leanSide = toward character left
+
+  // Idle breathing + exhausted droop/heavy breath.
+  const breathing = animState === 'idle' || animState === 'block';
+  const breathRate = opts.exhausted ? 3.4 : 1.7;
+  const breathAmp = opts.exhausted ? 0.016 : 0.008;
+  rig.modelRoot.position.y = breathing
+    ? Math.sin(rig.animClock * breathRate) * breathAmp - (opts.exhausted ? 0.03 : 0)
+    : animState === 'dodge'
+    ? Math.sin(phaseOf(0.5) * Math.PI) * 0.85 // roll around body centre, not feet
+    : 0;
+
+  // Flask prop: raised to the mouth and tilted while drinking.
+  if (rig.flaskProp) {
+    const drinking = animState === 'drink';
+    rig.flaskProp.visible = drinking;
+    if (drinking) {
+      const ph = phaseOf(1.1);
+      const lift = Math.sin(Math.min(1, ph * 1.2) * Math.PI);
+      rig.flaskProp.position.set(0.24 - lift * 0.1, 1.05 + lift * 0.52, 0.3 - lift * 0.08);
+      rig.flaskProp.rotation.set(-lift * 1.9, 0, lift * 0.35);
+    }
+  }
+
+  // Status-effect / exhausted tinting (body materials + shell).
+  const statusColor =
+    opts.statusKind === 'burn' ? '#f97316' :
+    opts.statusKind === 'frost' ? '#7dd3fc' :
+    opts.statusKind === 'poison' ? '#84cc16' : null;
+  if (rig.tintMats) {
+    const pulse = 0.5 + Math.sin(rig.animClock * 9) * 0.5;
+    for (const t of rig.tintMats) {
+      if (statusColor) {
+        t.mat.color.setHex(t.color).lerp(new THREE.Color(statusColor), 0.28 + pulse * 0.14);
+        if (t.mat.emissive) {
+          t.mat.emissive.set(statusColor);
+          t.mat.emissiveIntensity = Math.max(t.emissiveIntensity, 0.32 + pulse * 0.3);
+        }
+      } else if (opts.exhausted) {
+        // Desaturate toward grey + periodic dull flash.
+        const base = new THREE.Color(t.color);
+        const lum = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b;
+        t.mat.color.copy(base).lerp(new THREE.Color(lum, lum, lum), 0.62)
+          .multiplyScalar(0.82 + pulse * 0.1);
+        if (t.mat.emissive) { t.mat.emissive.setHex(t.emissive); t.mat.emissiveIntensity = t.emissiveIntensity; }
+      } else {
+        t.mat.color.setHex(t.color);
+        if (t.mat.emissive) { t.mat.emissive.setHex(t.emissive); t.mat.emissiveIntensity = t.emissiveIntensity; }
+      }
+    }
+  }
+  if (rig.statusShell) {
+    const shellColor = statusColor || (opts.exhausted ? '#9ca3af' : null);
+    rig.statusShell.visible = Boolean(shellColor);
+    if (shellColor) {
+      const mat = rig.statusShell.material as THREE.MeshBasicMaterial;
+      mat.color.set(shellColor);
+      mat.opacity = (opts.exhausted && !statusColor ? 0.1 : 0.16) +
+        Math.sin(rig.animClock * 8) * 0.05;
+      rig.statusShell.rotation.y = rig.animClock * 1.6;
+    }
+  }
 
   if (rig.baseModelScale) {
     const crouch =
-      animState === 'block' ? 0.965 : animState === 'dodge' ? 0.94 : animState === 'charged' ? 0.97 : 1;
+      animState === 'block' ? 0.965 : animState === 'dodge' ? 0.9 :
+      animState === 'charged' ? 0.97 : animState === 'drink' ? 0.985 :
+      opts.exhausted ? 0.97 : 1;
     const sy = rig.baseModelScale.y * crouch;
     rig.modelRoot.scale.y += (sy - rig.modelRoot.scale.y) * Math.min(1, dt * 12);
   }
@@ -1051,6 +1402,7 @@ export function updateHumanoidAnimation(
     const dir = animState === 'attack2' ? -1 : 1;
     const big = animState === 'heavy' || animState === 'charged' || animState === 'special';
     rig.slashArc.visible = true;
+    rig.slashArc.rotation.x = animState === 'attack3' ? Math.PI / 2.6 : Math.PI / 2;
     rig.slashArc.rotation.z = dir * (phase - 0.5) * 4.6;
     rig.slashArc.scale.setScalar(big ? 1.35 : 1);
     (rig.slashArc.material as THREE.MeshBasicMaterial).opacity =
@@ -1071,8 +1423,12 @@ export function updateHumanoidAnimation(
   if (rig.guardRing) {
     const g = Math.max(
       opts.guardFlash || 0,
-      animState === 'parry' ? Math.min(1, animTimer * 4) : 0
+      animState === 'parry' || animState === 'parry_success'
+        ? Math.min(1, animTimer * 4) : 0
     );
+    if (animState === 'parry_success') {
+      (rig.guardRing.material as THREE.MeshBasicMaterial).color.set('#fbbf24');
+    }
     rig.guardRing.visible = g > 0.02;
     if (rig.guardRing.visible) {
       (rig.guardRing.material as THREE.MeshBasicMaterial).opacity = g * 0.75;

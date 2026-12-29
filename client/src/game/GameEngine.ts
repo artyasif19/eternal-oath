@@ -106,7 +106,24 @@ function parseGameplaySettings(raw: string | null, legacySensitivity: number): G
   return out;
 }
 
-const LOCKED_ANIM_STATES: AnimState[] = ['attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special', 'dodge', 'hit'];
+const LOCKED_ANIM_STATES: string[] = [
+  'attack1', 'attack2', 'attack3', 'heavy', 'charged', 'special', 'dodge', 'hit',
+  'drink', 'hurt', 'parry_success', 'boss_phase'
+];
+
+/**
+ * v3 key map (engine-owned; T/B/Tab belong to the UI workstream):
+ *  R flask · G bond heal · V ping marker (Shift+V loot) · E interact/puzzle
+ *  F lock-on · Q special · C cycle weapon · Space dodge · J jump
+ *  H heavy (also RMB tap / Shift+LMB) · Y eternal bond · Z/X cycle lock
+ *  1-5 emotes (wave/sit/point/bow/cheer) · Esc pause
+ *  UI-owned, NOT bound here: T quick chat · B shop/shrine · Tab journal
+ */
+export const ENGINE_KEY_MAP = {
+  flask: 'R', bondHeal: 'G', ping: 'V', interact: 'E', lockOn: 'F',
+  special: 'Q', cycleWeapon: 'C', dodge: 'Space', jump: 'J', heavy: 'H',
+  eternalBond: 'Y', emotes: '1-5', pause: 'Esc'
+} as const;
 
 interface FloatingWorldText {
   id: string;
@@ -119,6 +136,7 @@ interface FloatingWorldText {
   scale: number;
 }
 
+type BossStateLike = { respawnTimer?: number };
 interface PlayerVisualEntry {
   rig: HumanoidRig;
   targetPos: THREE.Vector3;
@@ -151,6 +169,8 @@ export class GameEngine {
   private bossVisuals = new Map<string, CreatureVisualEntry>();
   private prevEnemyState = new Map<string, string>();
   private prevBossState = new Map<string, string>();
+  private prevBossPhase = new Map<string, number>();
+  private wasExhausted = false;
   private snapshotReceivedAt = 0;
 
   public latestSnapshot: RoomSnapshot | null = null;
@@ -445,7 +465,75 @@ export class GameEngine {
   }
 
   public sendInteract() {
+    // Near a puzzle node, E drives the puzzle; otherwise plain interact.
+    const me = this.getLocalPlayer();
+    const snap = this.latestSnapshot as (RoomSnapshot & {
+      puzzles?: Array<{ id: string; solved?: boolean; nodes?: Array<{ id: string; pos: { x: number; z: number } }> }>;
+    }) | null;
+    if (me && snap?.puzzles) {
+      let best: { puzzleId: string; nodeId: string; dist: number } | null = null;
+      for (const puzzle of snap.puzzles) {
+        if (puzzle.solved) continue;
+        for (const node of puzzle.nodes ?? []) {
+          const dist = Math.hypot(node.pos.x - me.pos.x, node.pos.z - me.pos.z);
+          if (dist <= 6 && (!best || dist < best.dist)) {
+            best = { puzzleId: puzzle.id, nodeId: node.id, dist };
+          }
+        }
+      }
+      if (best) {
+        this.socket.emit('puzzle_interact', { puzzleId: best.puzzleId, nodeId: best.nodeId });
+        return;
+      }
+    }
     this.socket.emit('interact');
+  }
+
+  /** R / mobile heal button: drink a flask (server validates charges). */
+  public useFlask() {
+    this.triggerCombatAction('use_flask' as CombatActionType);
+  }
+
+  /** G / mobile bond button. */
+  public bondHeal() {
+    const me = this.getLocalPlayer();
+    if (me && (me.dead || me.downed)) return;
+    this.socket.emit('bond_heal', {});
+  }
+
+  /** V: ping marker at the aim/ground point ahead (or on lock target). */
+  public pingMarker(kind?: 'danger' | 'loot' | 'here' | 'boss') {
+    const me = this.getLocalPlayer();
+    if (!me) return;
+    const lockPos = this.getLockTargetPos();
+    let pos: { x: number; z: number };
+    let resolved = kind;
+    if (lockPos) {
+      pos = { x: lockPos.x, z: lockPos.z };
+      if (!resolved) {
+        const isBoss = this.latestSnapshot?.bosses.some((b) => b.id === this.lockTargetId);
+        resolved = isBoss ? 'boss' : 'danger';
+      }
+    } else {
+      const yaw = this.camYawTarget + Math.PI;
+      const dist = 8;
+      pos = { x: me.pos.x + Math.sin(yaw) * dist, z: me.pos.z + Math.cos(yaw) * dist };
+      resolved = resolved ?? 'here';
+    }
+    pos.x = Math.max(-178, Math.min(176, pos.x));
+    pos.z = Math.max(-172, Math.min(82, pos.z));
+    this.socket.emit('ping_marker', { kind: resolved, pos });
+    soundEngine.playPing();
+    this.vfx.spawnBeam(
+      { x: pos.x, y: getTerrainHeight(pos.x, pos.z), z: pos.z },
+      resolved === 'danger' ? '#ef4444' : resolved === 'loot' ? '#fbbf24' :
+      resolved === 'boss' ? '#c084fc' : '#38bdf8'
+    );
+  }
+
+  public jumpPublic() { this.queueJump(); }
+  public heavyAttackPublic() {
+    if (this.triggerCombatAction('heavy_attack')) soundEngine.playSwing(true);
   }
 
   public toggleLockOnPublic() {
@@ -533,6 +621,44 @@ export class GameEngine {
     } else if (ev.kind === 'trap_burst' && ev.pos) {
       this.spawnCappedBurst(ev.pos, '#ef4444', 16, 6);
       if (nearMe(ev.pos, 6)) this.addShake(0.24);
+    } else if ((ev.kind as string) === 'bond_heal') {
+      const positions = (this.latestSnapshot?.players ?? [])
+        .filter((pl) => pl.connected && !pl.dead)
+        .map((pl) => pl.pos);
+      this.vfx.spawnBondHeal(positions.length ? positions : ev.pos ? [ev.pos] : []);
+      soundEngine.playBondHeal();
+    } else if ((ev.kind as string) === 'flask_used' && ev.pos) {
+      this.vfx.spawnFlaskFx(ev.pos);
+      soundEngine.playFlask();
+    } else if ((ev.kind as string) === 'puzzle_progress' && ev.pos) {
+      this.spawnCappedBurst(ev.pos, '#a78bfa', 14, 4);
+      this.vfx.spawnShockwave(ev.pos, '#a78bfa', 3);
+      soundEngine.playPuzzle(false);
+    } else if ((ev.kind as string) === 'puzzle_solved' && ev.pos) {
+      this.spawnCappedBurst(ev.pos, '#4ade80', 26, 6);
+      this.vfx.spawnBeam(ev.pos, '#4ade80', 10);
+      soundEngine.playPuzzle(true);
+    } else if ((ev.kind as string) === 'boss_respawn' && ev.pos) {
+      this.vfx.spawnShockwave(ev.pos, '#c084fc', 8);
+      this.spawnCappedBurst(ev.pos, '#c084fc', 24, 6);
+      soundEngine.playBossPhase();
+      if (nearMe(ev.pos, 26)) this.addShake(0.25);
+    } else if ((ev.kind as string) === 'story_beat') {
+      if (ev.pos) this.vfx.spawnBeam(ev.pos, '#e8c877', 12);
+      soundEngine.playShrine();
+    } else if ((ev.kind as string) === 'shop_purchase' && ev.pos) {
+      this.spawnCappedBurst(ev.pos, '#e8c877', 14, 3.6);
+      soundEngine.playLoot('rare');
+    } else if ((ev.kind as string) === 'marker' && ev.pos) {
+      this.vfx.spawnBeam(ev.pos, '#38bdf8', 6.5);
+      if (ev.targetId !== this.localPlayerId) soundEngine.playPing();
+    } else if ((ev.kind as string) === 'quick_chat' && ev.pos) {
+      this.spawnCappedBurst(ev.pos, '#e2e8f0', 6, 2.4);
+    } else if ((ev.kind as string) === 'character_changed' && ev.pos) {
+      this.vfx.spawnShockwave(ev.pos, '#e8c877', 3.5);
+      soundEngine.playShrine();
+    } else if ((ev.kind as string) === 'difficulty_changed') {
+      soundEngine.playUiConfirm();
     }
   }
 
@@ -557,8 +683,9 @@ export class GameEngine {
     for (const p of snap.players) {
       const build = p.appearance.bodyBuild || 'balanced';
       const fhair = p.appearance.facialHair || 0;
-      const ext = p.appearance as CharacterAppearance & { cloakColor?: string; outfitColor?: string; accessory?: number };
-      const appKey = `${p.appearance.gender}_${p.appearance.classId}_${p.appearance.armorPreset}_${p.appearance.hairStyle}_${p.appearance.hairColor}_${p.appearance.skinTone}_${p.appearance.facePreset}_${p.appearance.eyeShape || 0}_${p.appearance.eyeColor || ''}_${fhair}_${build}_${ext.cloakColor || ''}_${ext.outfitColor || ''}_${ext.accessory || 0}_${p.equippedArmor}`;
+      const ext = p.appearance as CharacterAppearance & { cloakColor?: string; outfitColor?: string; accessory?: number; emblemId?: string };
+      const emblemId = ext.emblemId ?? (p as PlayerState & { emblemId?: string }).emblemId ?? '';
+      const appKey = `${p.appearance.gender}_${p.appearance.classId}_${p.appearance.armorPreset}_${p.appearance.hairStyle}_${p.appearance.hairColor}_${p.appearance.skinTone}_${p.appearance.facePreset}_${p.appearance.eyeShape || 0}_${p.appearance.eyeColor || ''}_${fhair}_${build}_${ext.cloakColor || ''}_${ext.outfitColor || ''}_${ext.accessory || 0}_${p.equippedArmor}_${emblemId}`;
       let entry = this.playerRigs.get(p.id);
       if (!entry || entry.appearanceKey !== appKey) {
         if (entry) this.scene.remove(entry.rig.root);
@@ -577,7 +704,7 @@ export class GameEngine {
         this.playerRigs.set(p.id, entry);
       }
       entry.rig.root.visible = p.connected;
-      equipRigGear(entry.rig, p.equippedWeapon, p.equippedShield || 'none', p.equippedHelmet || 'none');
+      equipRigGear(entry.rig, p.equippedWeapon, p.equippedShield || 'none', p.equippedHelmet || 'none', emblemId || undefined);
       entry.targetPos.set(p.pos.x, p.pos.y, p.pos.z);
       entry.targetYaw = p.yaw;
       entry.rig.bondBubble.visible = p.eternalBondTimer > 0;
@@ -627,6 +754,17 @@ export class GameEngine {
       }
     }
     for (const b of snap.bosses) {
+      const prevPhase = this.prevBossPhase.get(b.id);
+      if (prevPhase !== undefined && b.phase > prevPhase && b.state !== 'dormant' && !b.defeated) {
+        this.spawnCappedBurst({ x: b.pos.x, y: b.pos.y + 1.6, z: b.pos.z },
+          '#fbbf24', 30, 7.5);
+        this.vfx.spawnShockwave(b.pos, '#fbbf24', 7);
+        soundEngine.playBossPhase();
+        if (meNow && Math.hypot(b.pos.x - meNow.pos.x, b.pos.z - meNow.pos.z) < 30) {
+          this.addShake(0.3);
+        }
+      }
+      this.prevBossPhase.set(b.id, b.phase);
       const prevState = this.prevBossState.get(b.id);
       if (prevState !== b.state) {
         this.prevBossState.set(b.id, b.state);
@@ -646,7 +784,10 @@ export class GameEngine {
         };
         this.bossVisuals.set(b.id, entry);
       }
-      entry.targetPos.set(b.pos.x, b.pos.y, b.pos.z);
+      const respawning = (b.defeated || b.state === 'dead') &&
+        (((b as BossStateLike).respawnTimer ?? 0) > 0);
+      if (respawning) entry.targetPos.set(b.arenaCenter.x, b.arenaCenter.y, b.arenaCenter.z);
+      else entry.targetPos.set(b.pos.x, b.pos.y, b.pos.z);
       entry.targetYaw = b.yaw;
     }
   }
@@ -660,9 +801,11 @@ export class GameEngine {
       this.onMenuToggle?.('pause');
       return;
     }
+    // Tab/B/T are UI-owned in v3 (journal / shop / quick chat): the engine
+    // must not bind them. preventDefault Tab only to stop focus traversal
+    // when the UI has not claimed it.
     if (e.code === 'Tab') {
       e.preventDefault();
-      this.onMenuToggle?.('inventory');
       return;
     }
 
@@ -674,26 +817,32 @@ export class GameEngine {
       e.preventDefault();
       if (this.triggerCombatAction('dodge')) soundEngine.playDodge();
     } else if (e.code === 'KeyV') {
-      this.queueJump();
+      // v3 ping marker (Shift+V = loot). Jump moved to J.
+      this.pingMarker(e.shiftKey ? 'loot' : undefined);
     } else if (e.code === 'KeyG') {
-      // Dedicated heavy attack (RMB tap remains as documented).
-      if (this.triggerCombatAction('heavy_attack')) soundEngine.playSwing(true);
+      // v3 bond heal. Heavy moved to H (RMB tap / Shift+LMB unchanged).
+      this.bondHeal();
+    } else if (e.code === 'KeyJ') {
+      this.queueJump();
+    } else if (e.code === 'KeyH') {
+      this.heavyAttackPublic();
     } else if (e.code === 'KeyZ') {
       this.cycleLockTarget(-1);
     } else if (e.code === 'KeyX') {
       this.cycleLockTarget(1);
     } else if (e.code === 'KeyE') {
-      this.socket.emit('interact');
+      this.sendInteract();
     } else if (e.code === 'KeyQ') {
       this.triggerCombatAction('special_ability');
       soundEngine.playCast();
-    } else if (e.code === 'KeyR' || e.code === 'KeyH') {
-      this.triggerCombatAction('use_potion');
+    } else if (e.code === 'KeyR') {
+      this.useFlask();
     } else if (e.code === 'KeyC') {
       this.triggerCombatAction('cycle_weapon');
-    } else if (e.code === 'KeyB') {
+    } else if (e.code === 'KeyY') {
+      // Eternal Bond (was B; B is the UI shop/shrine menu in v3).
       this.triggerCombatAction('eternal_bond');
-    } else if (e.code === 'KeyF' || e.code === 'KeyT') {
+    } else if (e.code === 'KeyF') {
       this.toggleLockOn();
     } else if (e.code === 'Digit1') {
       this.sendEmote('wave');
@@ -701,7 +850,12 @@ export class GameEngine {
       this.sendEmote('sit');
     } else if (e.code === 'Digit3') {
       this.sendEmote('point');
+    } else if (e.code === 'Digit4') {
+      this.sendEmote('bow' as EmoteType);
+    } else if (e.code === 'Digit5') {
+      this.sendEmote('cheer' as EmoteType);
     }
+    // KeyT / KeyB / Tab intentionally unbound here (UI-owned).
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
@@ -911,7 +1065,7 @@ export class GameEngine {
       case 'light_attack': return weapon.lightStamina;
       case 'heavy_attack': return weapon.heavyStamina;
       case 'charged_attack': return Math.round(weapon.heavyStamina * 1.25);
-      case 'dodge': return 16;
+      case 'dodge': return 22; // v3 BALANCE dodge cost (was 16)
       default: return 0;
     }
   }
@@ -922,7 +1076,8 @@ export class GameEngine {
     // Snapshot is up to ~50ms + latency old; credit passive regen so
     // prediction does not falsely refuse actions the server accepts.
     const ageSec = Math.min(0.35, (performance.now() - this.snapshotReceivedAt) / 1000);
-    return Math.min(me.maxStamina, me.stamina + (me.blocking ? 8 : 26) * ageSec);
+    // v3 BALANCE: regen 13/s (6/s blocking), was 26/8.
+    return Math.min(me.maxStamina, me.stamina + (me.blocking ? 6 : 13) * ageSec);
   }
 
   /**
@@ -933,14 +1088,26 @@ export class GameEngine {
    * direction (including backstep) via a fresh movement packet.
    * Returns true when the action was sent or buffered.
    */
-  public triggerCombatAction(action: CombatActionType, fromBuffer = false): boolean {
+  public triggerCombatAction(actionIn: CombatActionType, fromBuffer = false): boolean {
     const me = this.getLocalPlayer();
     if (me && (me.dead || me.downed)) return false;
+    // v3 aliases: potions are flasks now; bond heal has its own event.
+    const action = (actionIn as string) === 'use_potion'
+      ? ('use_flask' as CombatActionType) : actionIn;
+    if ((action as string) === 'bond_heal') {
+      this.bondHeal();
+      return true;
+    }
+    const exhausted = Boolean((me as (PlayerState & { exhausted?: boolean }) | undefined)?.exhausted);
+    if (exhausted && (action === 'dodge' || action === 'heavy_attack' || action === 'charged_attack')) {
+      soundEngine.playExhausted();
+      // Still emit: server is authoritative and may have recovered us.
+    }
 
     const bufferable =
       action === 'light_attack' || action === 'heavy_attack' ||
       action === 'charged_attack' || action === 'dodge';
-    if (!fromBuffer && bufferable && me && LOCKED_ANIM_STATES.includes(me.animState) && me.animTimer > 0.14) {
+    if (!fromBuffer && bufferable && me && LOCKED_ANIM_STATES.includes(me.animState as string) && me.animTimer > 0.14) {
       // Pressed during a swing: chain it as the recovery window opens
       // (server accepts interrupts at animTimer <= 0.14).
       this.bufferedAction = { action, expiresAt: performance.now() + 420 };
@@ -1019,7 +1186,7 @@ export class GameEngine {
     }
     const me = this.getLocalPlayer();
     if (!me) return;
-    if (!LOCKED_ANIM_STATES.includes(me.animState) || me.animTimer <= 0.13) {
+    if (!LOCKED_ANIM_STATES.includes(me.animState as string) || me.animTimer <= 0.13) {
       const { action } = this.bufferedAction;
       this.bufferedAction = null;
       if (this.triggerCombatAction(action, true)) {
@@ -1148,9 +1315,12 @@ export class GameEngine {
       cameraYaw: this.camYawTarget,
       // Sprint only with real forward intent and predicted stamina;
       // the server re-checks stamina/blocking authoritatively.
+      // v3 BALANCE speeds (server): walk 4.4, sprint 6.6; exhausted
+      // players cannot sprint until stamina recovers past 30%.
       sprint: Boolean(
         wantSprint && !this.walkModifier && !blocking && mag > 0.55 &&
-        (!me || me.stamina > 3)
+        (!me || (me.stamina > 3 &&
+          !(me as PlayerState & { exhausted?: boolean }).exhausted))
       ),
       jump,
       blocking,
@@ -1351,10 +1521,39 @@ export class GameEngine {
               3.6
             );
           }
+          if (p.animState === ('drink' as AnimState)) {
+            this.vfx.spawnFlaskFx(rigPos);
+            if (isMe) soundEngine.playFlask();
+          } else if (p.animState === ('parry_success' as AnimState)) {
+            this.spawnCappedBurst(
+              { x: rigPos.x, y: rigPos.y + 1.2, z: rigPos.z }, '#fbbf24', 16, 6);
+            this.vfx.spawnShockwave(rigPos, '#fbbf24', 2.6);
+            soundEngine.playParry();
+            if (isMe) this.addHitStop(40);
+          } else if (p.animState === ('hurt' as AnimState) && isMe) {
+            soundEngine.playPlayerHurt();
+            this.addShake(0.18);
+          } else if (p.animState === ('boss_phase' as AnimState)) {
+            this.vfx.spawnShockwave(rigPos, '#e8c877', 4);
+          }
           entry.prevAnim = p.animState;
         }
 
+        const pv3 = p as PlayerState & {
+          exhausted?: boolean;
+          statusEffects?: Array<{ kind: 'burn' | 'frost' | 'poison'; remaining: number }>;
+        };
+        const statusKind = (pv3.statusEffects ?? [])
+          .filter((e) => e.remaining > 0)
+          .sort((a, b) => b.remaining - a.remaining)[0]?.kind ?? null;
+        if (isMe) {
+          const ex = Boolean(pv3.exhausted);
+          if (ex && !this.wasExhausted) soundEngine.playExhausted();
+          this.wasExhausted = ex;
+        }
         updateHumanoidAnimation(entry.rig, p.animState, dt, p.animTimer, {
+          exhausted: Boolean(pv3.exhausted),
+          statusKind,
           speed: groundSpeed,
           leanForward,
           leanSide: THREE.MathUtils.clamp(sideSpeed * 0.02, -0.16, 0.16),
@@ -1390,6 +1589,12 @@ export class GameEngine {
       }
 
       const region = me ? getRegionAt(me.pos.x, me.pos.z) : 'forgotten_kingdom';
+      const snapV3 = snap as RoomSnapshot & {
+        puzzles?: Array<{ id: string; solved?: boolean; nodes?: Array<{ id: string; label?: string; pos: { x: number; y: number; z: number }; active?: boolean }> }>;
+        markers?: Array<{ id: string; kind?: string; pos: { x: number; y: number; z: number } }>;
+        story?: { objectiveId?: string; objectiveText?: string; objectiveHint?: string;
+                  objectivePos?: { x: number; y: number; z: number } };
+      };
       this.world.update(
         timeSec,
         dt,
@@ -1400,7 +1605,14 @@ export class GameEngine {
         snap.collectibles,
         snap.coopDoors,
         snap.traps,
-        this.scene
+        this.scene,
+        {
+          puzzles: snapV3.puzzles ?? [],
+          markers: snapV3.markers ?? [],
+          story: snapV3.story
+            ? { ...snapV3.story, objectivePos: snapV3.story.objectivePos ?? this.deriveObjectivePos(snap) ?? undefined }
+            : undefined
+        }
       );
       this.vfx.syncProjectiles(snap.projectiles);
       this.vfx.updateBondTether(snap.players, timeSec);
@@ -1414,7 +1626,7 @@ export class GameEngine {
         : false;
       soundEngine.setCombatIntensity(bossActive ? 1 : aggroNear ? 0.65 : 0);
       if (me && (me.animState === 'run' || me.animState === 'sprint' || me.animState === 'walk')) {
-        const stepInterval = me.animState === 'sprint' ? 0.3 : me.animState === 'run' ? 0.38 : 0.5;
+        const stepInterval = me.animState === 'sprint' ? 0.34 : me.animState === 'run' ? 0.44 : 0.56;
         if (timeSec - this.lastFootstepAt >= stepInterval) {
           this.lastFootstepAt = timeSec;
           soundEngine.playFootstep(region === 'sunken_ruins' ? 'stone' : 'grass', me.animState === 'sprint');
@@ -1635,6 +1847,41 @@ export class GameEngine {
       .filter((x): x is FloatingDamageUI => x !== null);
   }
 
+  /** Objective beam position derived from objectiveId when the server
+   *  sends no explicit objectivePos (contract StoryState has hint text). */
+  private deriveObjectivePos(snap: RoomSnapshot): { x: number; y: number; z: number } | null {
+    const story = (snap as RoomSnapshot & { story?: { objectiveId?: string } }).story;
+    const id = (story?.objectiveId || '').toLowerCase();
+    if (!id) return null;
+    const bossAt = (bossId: string) => {
+      const b = snap.bosses.find((x) => (x.id as string) === bossId);
+      return b ? { x: b.arenaCenter.x, y: b.arenaCenter.y, z: b.arenaCenter.z } : null;
+    };
+    for (const bossId of ['ashen_warden', 'hollow_beast', 'queen_of_shadows',
+                          'fallen_king', 'thornmother', 'drowned_choirmaster']) {
+      if (id.includes(bossId) || id.includes(bossId.split('_')[0])) {
+        const pos = bossAt(bossId);
+        if (pos) return pos;
+      }
+    }
+    if (id.includes('puzzle') || id.includes('rune') || id.includes('brazier')) {
+      const puzzles = (snap as RoomSnapshot & {
+        puzzles?: Array<{ solved?: boolean; nodes?: Array<{ pos: { x: number; y: number; z: number } }> }>;
+      }).puzzles ?? [];
+      const open = puzzles.find((pz) => !pz.solved && (pz.nodes?.length ?? 0) > 0);
+      if (open?.nodes?.[0]) return open.nodes[0].pos;
+    }
+    if (id.includes('shrine') || id.includes('kindle') || id.includes('light')) {
+      const unlit = snap.shrines.find((sh) => !sh.lit) ?? snap.shrines[0];
+      if (unlit) return unlit.pos;
+    }
+    if (id.includes('rematch') || id.includes('mastery')) {
+      const defeated = snap.bosses.find((b) => b.defeated);
+      if (defeated) return defeated.arenaCenter;
+    }
+    return null;
+  }
+
   private computeInteractPrompt(snap: RoomSnapshot, me?: PlayerState): string | null {
     if (!me || me.dead || me.downed) return null;
     const dist = (a: { x: number; z: number }, b: { x: number; z: number }) =>
@@ -1647,9 +1894,25 @@ export class GameEngine {
       return `[E] Revive ${downedPartner.appearance.name} (${Math.round(downedPartner.reviveProgress * 100)}%)`;
     }
 
+    const puzzles = (snap as RoomSnapshot & {
+      puzzles?: Array<{ name?: string; solved?: boolean; progress?: number;
+        nodes?: Array<{ label?: string; pos: { x: number; z: number }; active?: boolean }> }>;
+    }).puzzles ?? [];
+    for (const puzzle of puzzles) {
+      if (puzzle.solved) continue;
+      for (const node of puzzle.nodes ?? []) {
+        if (dist(me.pos, node.pos) <= 6) {
+          return `[E] ${node.label || 'Activate'} — ${puzzle.name || 'Puzzle'}` +
+            (typeof puzzle.progress === 'number' ? ` (${puzzle.progress})` : '');
+        }
+      }
+    }
+
     for (const s of snap.shrines) {
       if (dist(me.pos, s.pos) < 4.0) {
-        return s.lit ? `[E] Rest at ${s.name}` : `[E] Kindle ${s.name}`;
+        return s.lit
+          ? `[E] Rest at ${s.name} · [B] Shop / Travel`
+          : `[E] Kindle ${s.name}`;
       }
     }
 
@@ -1680,6 +1943,8 @@ export class GameEngine {
 
   public dispose() {
     this.rafRunning = false;
+    this.socket.off('room_snapshot');
+    this.socket.off('world_event');
     cancelAnimationFrame(this.animFrame);
     if (this.pingInterval) clearInterval(this.pingInterval);
     window.removeEventListener('keydown', this.onKeyDown);

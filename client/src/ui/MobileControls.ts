@@ -2,9 +2,23 @@ import { GameEngine } from '../game/GameEngine';
 import { soundEngine } from '../audio/soundEngine';
 import { EO_SETTINGS_EVENT, EoSettings, loadEoSettings } from './CharacterCreator';
 
+/**
+ * Gameplay v3 touch actions that live in the HUD (socket emits / panels).
+ * Heal = combat_action 'use_flask', bond = 'bond_heal' socket event,
+ * ping cycles danger/loot/here, quick-chat + shrine open HUD panels.
+ */
+export interface MobileV3Actions {
+  onHeal?: () => void;
+  onBondHeal?: () => void;
+  onPing?: () => void;
+  onQuickChat?: () => void;
+  onShrine?: () => void;
+}
+
 export class MobileControlsUI {
   private root: HTMLElement;
   private engine: GameEngine;
+  private actions: MobileV3Actions;
   private joyPointerId: number | null = null;
   private camPointerId: number | null = null;
   private camLastX = 0;
@@ -17,8 +31,9 @@ export class MobileControlsUI {
     this.touchSensitivity = (e as CustomEvent<EoSettings>).detail.touchSensitivity;
   };
 
-  constructor(hudRoot: HTMLElement, engine: GameEngine) {
+  constructor(hudRoot: HTMLElement, engine: GameEngine, actions: MobileV3Actions = {}) {
     this.engine = engine;
+    this.actions = actions;
     this.root = document.createElement('div');
     this.root.className = 'mobile-controls-layer';
     hudRoot.appendChild(this.root);
@@ -54,17 +69,23 @@ export class MobileControlsUI {
 
       <!-- Right Action Buttons -->
       <div class="mob-right-cluster">
+        <div class="mob-utility-row mob-utility-row-v3">
+          <button id="mob-jump" class="mob-mini-btn" aria-label="Jump">JUMP</button>
+          <button id="mob-ping" class="mob-mini-btn" aria-label="Ping marker for partner">PING</button>
+          <button id="mob-quick" class="mob-mini-btn" aria-label="Quick chat keywords">CHAT</button>
+          <button id="mob-shrine" class="mob-mini-btn" style="border-color:var(--gold);color:var(--gold-bright);" aria-label="Shrine menu and shop">SHRINE</button>
+        </div>
         <div class="mob-utility-row">
           <button id="mob-lock" class="mob-mini-btn" aria-label="Lock on target">LOCK</button>
           <button id="mob-interact" class="mob-mini-btn" style="border-color:var(--gold);color:var(--gold-bright);" aria-label="Interact">USE</button>
-          <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;" aria-label="Use potion">HEAL</button>
+          <button id="mob-heal" class="mob-mini-btn" style="border-color:#ef4444;" aria-label="Drink flask">FLASK</button>
           <button id="mob-swap" class="mob-mini-btn" aria-label="Switch weapon">SWAP</button>
           <button id="mob-inv" class="mob-mini-btn" aria-label="Open equipment">GEAR</button>
           <button id="mob-pause" class="mob-mini-btn" aria-label="Pause menu">MENU</button>
         </div>
 
         <div class="mob-combat-pad">
-          <button id="mob-bond" class="mob-action-btn mob-sm" style="border-color:var(--bond-violet);" aria-label="Eternal Bond">BOND</button>
+          <button id="mob-bond" class="mob-action-btn mob-sm" style="border-color:var(--bond-violet);" aria-label="Bond Heal">BOND</button>
           <button id="mob-special" class="mob-action-btn mob-sm" style="border-color:#60a5fa;" aria-label="Special ability">SPEC</button>
           <button id="mob-block" class="mob-action-btn mob-sm" aria-label="Block (hold)">BLOCK</button>
           <button id="mob-dodge" class="mob-action-btn mob-md" aria-label="Dodge">DODGE</button>
@@ -222,11 +243,23 @@ export class MobileControlsUI {
       soundEngine.playCast();
     });
     bindTap('#mob-bond', () => {
-      this.engine.triggerCombatAction('eternal_bond');
+      // v3 Bond Heal (shared meter); falls back to the legacy Eternal Bond
+      // combat action if the HUD did not wire the socket emit.
+      if (this.actions.onBondHeal) this.actions.onBondHeal();
+      else this.engine.triggerCombatAction('eternal_bond');
     });
     bindTap('#mob-heal', () => {
-      this.engine.triggerCombatAction('use_potion');
+      // v3 flask (combat_action 'use_flask' via HUD); legacy potion fallback.
+      if (this.actions.onHeal) this.actions.onHeal();
+      else this.engine.triggerCombatAction('use_potion');
     });
+    bindTap('#mob-jump', () => {
+      const eng = this.engine as unknown as { jumpPublic?: () => void };
+      eng.jumpPublic?.();
+    });
+    bindTap('#mob-ping', () => this.actions.onPing?.());
+    bindTap('#mob-quick', () => this.actions.onQuickChat?.());
+    bindTap('#mob-shrine', () => this.actions.onShrine?.());
     bindTap('#mob-interact', () => {
       this.engine.sendInteract();
     });

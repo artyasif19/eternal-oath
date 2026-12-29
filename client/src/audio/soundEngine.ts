@@ -641,6 +641,32 @@ class SoundEngine {
     this.noiseBurst(1.1, 'lowpass', 420, 90, 0.16);
   }
 
+  // --- v3 cues -------------------------------------------------------
+  public playFlask() {
+    this.noiseBurst(0.35, 'bandpass', 900, 1600, 0.06, 2);
+    this.tone(523.25, 783.99, 0.4, 'sine', 0.1, 'sfx', 0.12);
+  }
+  public playBondHeal() {
+    [392, 587.33, 783.99, 1174.66].forEach((n, i) =>
+      this.tone(n, n * 1.01, 0.8, 'triangle', 0.14, 'sfx', i * 0.06));
+    this.noiseBurst(0.6, 'bandpass', 1400, 2800, 0.045, 2.2);
+  }
+  public playPing() {
+    this.tone(1046.5, 1046.5, 0.22, 'sine', 0.12);
+    this.tone(1567.98, 1567.98, 0.3, 'sine', 0.08, 'sfx', 0.09);
+  }
+  public playPuzzle(solved = false) {
+    const notes = solved ? [440, 554.37, 659.25, 880] : [440, 659.25];
+    notes.forEach((n, i) => this.tone(n, n, 0.5, 'triangle', 0.12, 'sfx', i * 0.08));
+  }
+  public playBossPhase() {
+    this.tone(98, 49, 0.9, 'sawtooth', 0.2);
+    this.noiseBurst(0.7, 'lowpass', 900, 120, 0.16);
+  }
+  public playExhausted() {
+    this.noiseBurst(0.3, 'bandpass', 500, 240, 0.07, 1.2);
+  }
+
   public playBossVictory() {
     this.setCombatIntensity(0);
     const chord = [261.63, 329.63, 392.0, 523.25, 659.25];

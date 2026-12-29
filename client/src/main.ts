@@ -4,8 +4,10 @@ import { GameEngine } from './game/GameEngine';
 import {
   CharacterCreatorUI,
   ContinueInfo,
+  DifficultyId,
   ExtendedAppearance,
   applyEoSettingsToDocument,
+  loadDifficulty,
   loadEoSettings
 } from './ui/CharacterCreator';
 import { GameHUD } from './ui/GameHUD';
@@ -150,7 +152,13 @@ type RoomResponse = { ok: boolean; roomCode?: string; playerId?: string; error?:
 /** Shared create/join/continue flow. Resolves true once in-world. */
 function requestRoom(
   event: 'create_room' | 'join_room',
-  payload: { playerToken: string; appearance: ExtendedAppearance; roomCode?: string }
+  payload: {
+    playerToken: string;
+    appearance: ExtendedAppearance;
+    roomCode?: string;
+    /** Gameplay v3: only create_room sets the realm difficulty (join ignores it). */
+    difficulty?: DifficultyId;
+  }
 ): Promise<boolean> {
   unlockAudio();
   const socket = connectSocket();
@@ -202,7 +210,11 @@ function showCreator(prefillRoom: string) {
     appRoot,
     prefillRoom,
     (appearance) =>
-      requestRoom('create_room', { playerToken: getOrCreatePlayerToken(), appearance }),
+      requestRoom('create_room', {
+        playerToken: getOrCreatePlayerToken(),
+        appearance,
+        difficulty: loadDifficulty()
+      }),
     (code, appearance) =>
       requestRoom('join_room', {
         roomCode: code,

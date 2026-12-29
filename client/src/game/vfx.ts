@@ -305,6 +305,33 @@ export class VFXManager {
     this.lockReticle.scale.setScalar(s);
   }
 
+  /** Vertical light beam (ping marker / objective / puzzle solved). */
+  public spawnBeam(pos: Vec3, color: string | number, height = 7) {
+    const geo = new THREE.CylinderGeometry(0.16, 0.42, height, 10, 1, true);
+    const mesh = new THREE.Mesh(geo, this.acquireMaterial(color, 0.55));
+    mesh.position.set(pos.x, pos.y + height / 2, pos.z);
+    this.scene.add(mesh);
+    mesh.userData.isBeam = true;
+    this.rings.push({ mesh, life: 0.9, maxLife: 0.9, maxScale: 0 });
+    this.spawnBurst({ x: pos.x, y: pos.y + 0.4, z: pos.z }, color, 10, 3.2);
+  }
+
+  /** v3 bond heal: gold shockwave + rising motes at each healed player. */
+  public spawnBondHeal(positions: Vec3[]) {
+    for (const pos of positions) {
+      this.spawnShockwave(pos, '#f5d0fe', 4.2);
+      this.spawnBurst({ x: pos.x, y: pos.y + 0.6, z: pos.z }, '#e8c877', 16, 2.6,
+        { life: 0.9, gravity: -2.5 });
+    }
+  }
+
+  /** v3 flask drink: crimson-gold rising sparkle. */
+  public spawnFlaskFx(pos: Vec3) {
+    this.spawnBurst({ x: pos.x, y: pos.y + 1.1, z: pos.z }, '#f87171', 12, 1.8,
+      { life: 0.8, gravity: -3 });
+    this.spawnShockwave(pos, '#dc2626', 1.8);
+  }
+
   public update(dt: number) {
     const step = Math.min(dt, 0.05);
     this.elapsed += step;
@@ -333,14 +360,21 @@ export class VFXManager {
       r.life -= step;
       if (r.life <= 0) {
         this.scene.remove(r.mesh);
+        if (r.mesh.userData.isBeam) r.mesh.geometry.dispose();
         this.releaseMaterial(r.mesh.material as THREE.Material);
         this.rings.splice(i, 1);
         continue;
       }
       const p = 1 - r.life / r.maxLife;
       const eased = 1 - Math.pow(1 - p, 3); // ease-out expansion
-      r.mesh.scale.setScalar(1 + eased * r.maxScale);
-      (r.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.8;
+      if (r.mesh.userData.isBeam) {
+        r.mesh.scale.set(1 + eased * 0.8, 1, 1 + eased * 0.8);
+        r.mesh.rotation.y += step * 3;
+        (r.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.55;
+      } else {
+        r.mesh.scale.setScalar(1 + eased * r.maxScale);
+        (r.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.8;
+      }
     }
   }
 }

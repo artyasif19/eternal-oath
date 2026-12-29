@@ -3,11 +3,13 @@ import {
   BootsId,
   BossId,
   ClassId,
+  DifficultyId,
   EnemyType,
   GlovesId,
   HelmetId,
   LootRarity,
   PlayerStats,
+  RegionId,
   ShieldId,
   WeaponId
 } from './types.js';
@@ -784,6 +786,10 @@ export interface BossDef {
   accentColor: string;
   rewardWeapon?: WeaponId;
   rewardArmor?: ArmorId;
+  /** Base gold per connected player on first kill (scaled by difficulty). */
+  goldReward?: number;
+  /** Existing model family the client re-skins for this boss. */
+  modelKind?: 'warden' | 'beast' | 'queen' | 'king' | 'stag_wolf' | 'wraith';
 }
 
 export const BOSS_DEFS: Record<BossId, BossDef> = {
@@ -800,7 +806,9 @@ export const BOSS_DEFS: Record<BossId, BossDef> = {
     scale: 1.95,
     primaryColor: '#2d2424',
     accentColor: '#fb923c',
-    rewardArmor: 'ashen_plate'
+    rewardArmor: 'ashen_plate',
+    goldReward: 250,
+    modelKind: 'warden'
   },
   hollow_beast: {
     id: 'hollow_beast',
@@ -815,7 +823,9 @@ export const BOSS_DEFS: Record<BossId, BossDef> = {
     scale: 2.1,
     primaryColor: '#1c2420',
     accentColor: '#2dd4bf',
-    rewardWeapon: 'moonlit_blade'
+    rewardWeapon: 'moonlit_blade',
+    goldReward: 350,
+    modelKind: 'beast'
   },
   queen_of_shadows: {
     id: 'queen_of_shadows',
@@ -830,7 +840,9 @@ export const BOSS_DEFS: Record<BossId, BossDef> = {
     scale: 1.85,
     primaryColor: '#201830',
     accentColor: '#c084fc',
-    rewardWeapon: 'sunfire_staff'
+    rewardWeapon: 'sunfire_staff',
+    goldReward: 450,
+    modelKind: 'queen'
   },
   fallen_king: {
     id: 'fallen_king',
@@ -845,7 +857,41 @@ export const BOSS_DEFS: Record<BossId, BossDef> = {
     scale: 2.35,
     primaryColor: '#181822',
     accentColor: '#f43f5e',
-    rewardWeapon: 'abyssal_halberd'
+    rewardWeapon: 'abyssal_halberd',
+    goldReward: 800,
+    modelKind: 'king'
+  },
+  thornmother: {
+    id: 'thornmother',
+    name: 'The Thornmother',
+    title: 'Root-Queen of the Whispering Forest',
+    loreIntro: 'The grove floor splits as antlered roots haul a vast stag-wolf matriarch into the light, her hide crawling with venomous thorns.',
+    maxHp: 1250,
+    maxStagger: 175,
+    damage: 37,
+    speed: 5.2,
+    xpReward: 700,
+    scale: 2.2,
+    primaryColor: '#24351f',
+    accentColor: '#84cc16',
+    goldReward: 400,
+    modelKind: 'stag_wolf'
+  },
+  drowned_choirmaster: {
+    id: 'drowned_choirmaster',
+    name: 'The Drowned Choirmaster',
+    title: 'Conductor of the Sunken Choir',
+    loreIntro: 'A drowned wraith in sodden vestments raises a frost-rimed baton; the flooded ruins answer with a choir of the dead.',
+    maxHp: 1420,
+    maxStagger: 155,
+    damage: 38,
+    speed: 4.5,
+    xpReward: 850,
+    scale: 1.95,
+    primaryColor: '#16283a',
+    accentColor: '#67e8f9',
+    goldReward: 500,
+    modelKind: 'wraith'
   }
 };
 
@@ -860,3 +906,224 @@ export function computeMaxStamina(stats: PlayerStats): number {
 export function computeMaxMana(stats: PlayerStats): number {
   return 55 + (stats.intelligence - 8) * 8;
 }
+
+
+// ---------------------------------------------------------------------------
+// Gameplay v3: difficulty, balance, shop, story, emblems, quick chat
+// ---------------------------------------------------------------------------
+
+export interface DifficultyDef {
+  id: DifficultyId;
+  name: string;
+  desc: string;
+  enemyHp: number;
+  enemyDamage: number;
+  enemySpeed: number;
+  /** Aggro-radius multiplier. */
+  aggression: number;
+  bossHp: number;
+  bossDamage: number;
+  rewardMult: number;
+  goldMult: number;
+  xpMult: number;
+  flasks: number;
+}
+
+export const DIFFICULTIES: Record<DifficultyId, DifficultyDef> = {
+  easy: {
+    id: 'easy', name: 'Easy', desc: 'A gentler oath. Foes hit softer; rewards are modest.',
+    enemyHp: 0.75, enemyDamage: 0.7, enemySpeed: 0.9, aggression: 0.9,
+    bossHp: 0.8, bossDamage: 0.75, rewardMult: 0.8, goldMult: 0.8, xpMult: 0.9, flasks: 6
+  },
+  normal: {
+    id: 'normal', name: 'Normal', desc: 'The oath as sworn. Balanced danger and reward.',
+    enemyHp: 1, enemyDamage: 1, enemySpeed: 1, aggression: 1,
+    bossHp: 1, bossDamage: 1, rewardMult: 1, goldMult: 1, xpMult: 1, flasks: 5
+  },
+  hard: {
+    id: 'hard', name: 'Hard', desc: 'Cruel foes, richer spoils. Four flasks must suffice.',
+    enemyHp: 1.35, enemyDamage: 1.3, enemySpeed: 1.08, aggression: 1.1,
+    bossHp: 1.4, bossDamage: 1.35, rewardMult: 1.5, goldMult: 1.5, xpMult: 1.4, flasks: 4
+  },
+  nightmare: {
+    id: 'nightmare', name: 'Nightmare', desc: 'The curse unbound. Three flasks against legend.',
+    enemyHp: 1.8, enemyDamage: 1.65, enemySpeed: 1.15, aggression: 1.2,
+    bossHp: 1.9, bossDamage: 1.7, rewardMult: 2.2, goldMult: 2.2, xpMult: 2, flasks: 3
+  }
+};
+
+/**
+ * Balance constants (v3). `before` values are the real pre-v3 numbers read
+ * from server/gameRoom.ts (run 6.1, sprint 9.4, block 3.2, stamina regen
+ * 26/s, dodge 16, sprint drain 14/s, potion heal 48% instant, damage x1).
+ */
+export const BALANCE = {
+  playerWalkSpeed: 4.4, // before: run/jog 6.1 (analog-scaled)
+  playerSprintSpeed: 6.6, // before: 9.4
+  playerBlockSpeed: 2.6, // before: 3.2
+  playerDamageScale: 0.78, // before: 1.0
+  staminaRegenPerSec: 13, // before: 26
+  staminaRegenBlockingPerSec: 6, // before: 8
+  staminaRegenBondPerSec: 20, // before: 34 (Eternal Bond active)
+  staminaRegenDelaySec: 0.9, // before: 0
+  sprintStaminaDrainPerSec: 16, // before: 14
+  dodgeStaminaCost: 22, // before: 16
+  jumpStaminaCost: 10, // unchanged
+  exhaustedRecoveryRatio: 0.3, // exhausted at 0 stamina until 30% recovered
+  flaskHealRatio: 0.45, // before: potion 0.48 instant
+  flaskDrinkSec: 1.1,
+  flaskInterruptDamage: 15,
+  maxFlaskCap: 8,
+  bondHealRatio: 0.35,
+  bondHealSoloRatio: 0.45,
+  bondHealCooldownSec: 45,
+  bossRespawnSec: 300,
+  bossRematchBaseGold: 150,
+  bossRematchPerLevelGold: 100,
+  shrineTravelGold: 25,
+  classChangeGold: 300,
+  classChangeCooldownSec: 60
+} as const;
+
+export interface EmblemDef {
+  id: string;
+  name: string;
+  symbol: string;
+  primaryColor: string;
+  secondaryColor: string;
+  defaultForClass?: ClassId;
+}
+
+export const EMBLEMS: EmblemDef[] = [
+  { id: 'oath', name: 'Eternal Oath', symbol: 'O', primaryColor: '#d4af37', secondaryColor: '#4c1d24' },
+  { id: 'knight', name: 'Silver Knight', symbol: 'K', primaryColor: '#cbd5e1', secondaryColor: '#334155', defaultForClass: 'knight' },
+  { id: 'warrior', name: 'Crimson Breaker', symbol: 'W', primaryColor: '#ef4444', secondaryColor: '#450a0a', defaultForClass: 'warrior' },
+  { id: 'mage', name: 'Astral Star', symbol: 'M', primaryColor: '#60a5fa', secondaryColor: '#172554', defaultForClass: 'mage' },
+  { id: 'assassin', name: 'Whispering Veil', symbol: 'A', primaryColor: '#a855f7', secondaryColor: '#1e1b2e', defaultForClass: 'assassin' },
+  { id: 'dragon', name: 'Ember Dragon', symbol: 'D', primaryColor: '#f97316', secondaryColor: '#431407' }
+];
+
+export function defaultEmblemForClass(classId: ClassId): string {
+  return EMBLEMS.find((e) => e.defaultForClass === classId)?.id ?? 'oath';
+}
+
+export type ShopItemKind =
+  | 'flask_upgrade' | 'consumable' | 'weapon' | 'helmet' | 'emblem' | 'respec' | 'character_change';
+
+export interface ShopItemDef {
+  id: string;
+  name: string;
+  desc: string;
+  price: number;
+  kind: ShopItemKind;
+  refId: string;
+  repeatable?: boolean;
+}
+
+export const SHOP_ITEMS: ShopItemDef[] = [
+  { id: 'emberfang_dagger', name: 'Emberfang Dagger', desc: 'Blackened fang blade; strikes can kindle burn.', price: 600, kind: 'weapon', refId: 'emberfang_dagger' },
+  { id: 'oathrune_sword', name: 'Oathrune Sword', desc: 'Dark blade etched with glowing oath-runes.', price: 1200, kind: 'weapon', refId: 'oathrune_sword' },
+  { id: 'morning_star', name: 'Morning Star', desc: 'Spiked iron ball; ruinous stagger.', price: 1000, kind: 'weapon', refId: 'morning_star' },
+  { id: 'miracle_blade', name: 'Miracle Blade', desc: 'Legendary relic blade; strikes can kindle burn.', price: 3000, kind: 'weapon', refId: 'miracle_blade' },
+  { id: 'crusader_helm', name: 'Crusader Great Helm', desc: 'Epic great helm of the old crusades.', price: 900, kind: 'helmet', refId: 'crusader_helm' },
+  { id: 'flask_upgrade', name: 'Sacred Flask Upgrade', desc: '+1 max flask (cap 8) and refill.', price: 800, kind: 'flask_upgrade', refId: 'flask_upgrade', repeatable: true },
+  { id: 'ember_tonic', name: 'Ember Tonic', desc: 'Restore 1 flask charge now (capped).', price: 120, kind: 'consumable', refId: 'ember_tonic', repeatable: true },
+  ...EMBLEMS.filter((e) => e.id !== 'oath').map((e): ShopItemDef => ({
+    id: `emblem_${e.id}`, name: `${e.name} Emblem`, desc: 'Sigil for shield and blade.', price: 250, kind: 'emblem', refId: e.id
+  })),
+  { id: 'respec', name: 'Rite of Reforging (Respec)', desc: 'Refund all allocated stat points.', price: 400, kind: 'respec', refId: 'respec', repeatable: true },
+  { id: 'character_change', name: 'Rite of New Form', desc: 'Credit for one class change at a shrine.', price: 300, kind: 'character_change', refId: 'character_change', repeatable: true }
+];
+
+export const QUICK_CHAT_KEYWORDS = [
+  'Help!', 'Boss here!', 'Heal please', 'Wait', 'Go!',
+  'Puzzle here', 'Loot here', 'Well fought', 'Thank you', 'Sorry'
+] as const;
+
+export interface StoryChapterDef {
+  chapter: number;
+  title: string;
+  objectiveId: string;
+  objectiveText: string;
+  objectiveHint: string;
+  journalTitle: string;
+  journalText: string;
+  rewardGold: number;
+  rewardXp: number;
+  region: RegionId;
+}
+
+export const STORY_CHAPTERS: StoryChapterDef[] = [
+  {
+    chapter: 1, title: 'Kindle the Way', objectiveId: 'light_shrine',
+    objectiveText: 'Light another Eternal Shrine',
+    objectiveHint: 'Shrines rest, refill flasks, and anchor fast travel. Seek one beyond the Awakening shrine.',
+    journalTitle: 'Two Souls Awaken',
+    journalText: 'Bound by an oath older than the curse, two souls wake beneath a broken crown. The shrines remember the way.',
+    rewardGold: 100, rewardXp: 80, region: 'forgotten_kingdom'
+  },
+  {
+    chapter: 2, title: 'The Cinder Gate', objectiveId: 'defeat_ashen_warden',
+    objectiveText: 'Defeat The Ashen Warden',
+    objectiveHint: 'North, beyond the castle, the Warden guards the cinder gate. Watch the overhead slam.',
+    journalTitle: 'Ashes of the Gate',
+    journalText: 'The Warden was once the king\u2019s shield. What grief melts a guardian into a gate?',
+    rewardGold: 200, rewardXp: 150, region: 'forgotten_kingdom'
+  },
+  {
+    chapter: 3, title: 'Runes of the Fallen Court', objectiveId: 'solve_puzzle',
+    objectiveText: 'Solve an ancient puzzle',
+    objectiveHint: 'Rune stones in the castle courtyard, or braziers in the Sunken Ruins. The hint tells the order.',
+    journalTitle: 'The Court\u2019s Riddle',
+    journalText: 'The old court sealed its treasures behind memory, not locks. Only those who read the stones may pass.',
+    rewardGold: 200, rewardXp: 150, region: 'forgotten_kingdom'
+  },
+  {
+    chapter: 4, title: 'Terror of the Grove', objectiveId: 'defeat_hollow_beast',
+    objectiveText: 'Defeat The Hollow Beast',
+    objectiveHint: 'East, in the Whispering Forest beyond the twin-seal gate. Beware the shadow pounce.',
+    journalTitle: 'The Forest Snarls',
+    journalText: 'The Beast was the grove\u2019s heart before the curse hollowed it. The trees still whisper its name.',
+    rewardGold: 300, rewardXp: 220, region: 'whispering_forest'
+  },
+  {
+    chapter: 5, title: 'The Root-Queen', objectiveId: 'defeat_thornmother',
+    objectiveText: 'Defeat The Thornmother',
+    objectiveHint: 'South-east in the Whispering Forest. Her roots poison; keep moving when the ground trembles.',
+    journalTitle: 'Mother of Thorns',
+    journalText: 'Every thorn in the forest is her child. Cut the mother, and the grove may breathe again.',
+    rewardGold: 350, rewardXp: 260, region: 'whispering_forest'
+  },
+  {
+    chapter: 6, title: 'Sovereign of Shadows', objectiveId: 'defeat_queen_of_shadows',
+    objectiveText: 'Defeat The Queen of Shadows',
+    objectiveHint: 'West and below, in the Sunken Ruins. Her orbs chill to the bone; close the distance.',
+    journalTitle: 'The Queen\u2019s Elegy',
+    journalText: 'She sang the kingdom to sleep and never woke. Her choir still hums beneath the water.',
+    rewardGold: 400, rewardXp: 300, region: 'sunken_ruins'
+  },
+  {
+    chapter: 7, title: 'The Drowned Choir', objectiveId: 'defeat_drowned_choirmaster',
+    objectiveText: 'Defeat The Drowned Choirmaster',
+    objectiveHint: 'Deep in the southern Sunken Ruins. He blinks between verses and conducts frost.',
+    journalTitle: 'Last Verse',
+    journalText: 'The Choirmaster drowned mid-hymn, baton raised. Silence him, and the ruins may rest.',
+    rewardGold: 450, rewardXp: 340, region: 'sunken_ruins'
+  },
+  {
+    chapter: 8, title: 'The Fallen King', objectiveId: 'defeat_fallen_king',
+    objectiveText: 'Defeat Malakor, The Fallen King',
+    objectiveHint: 'Beyond the Oath-Sealed Sanctum Gate. Two souls must stand as one.',
+    journalTitle: 'The Crown That Broke the World',
+    journalText: 'Malakor forged the Eternal Curse in grief. Only united steel and starlight can break his throne.',
+    rewardGold: 1000, rewardXp: 600, region: 'sunken_ruins'
+  },
+  {
+    chapter: 9, title: 'Mastery of the Oath', objectiveId: 'rematch_mastery',
+    objectiveText: 'Win a boss rematch (shrine rematch or respawned boss)',
+    objectiveHint: 'Fallen bosses return after 300s, or pay at a shrine to rematch at once. Stronger each time.',
+    journalTitle: 'The Oath Endures',
+    journalText: 'The curse is broken, yet legends return to test the worthy. The oath, eternal, endures.',
+    rewardGold: 600, rewardXp: 400, region: 'forgotten_kingdom'
+  }
+];

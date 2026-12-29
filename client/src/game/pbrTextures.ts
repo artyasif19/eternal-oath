@@ -212,3 +212,61 @@ export function generateGlowSpriteTexture(): THREE.CanvasTexture {
   glowTextureCache = tex;
   return tex;
 }
+
+/**
+ * v3 procedural cobblestone texture for path/street strips (used when the
+ * bundled cobble maps are absent, and tinted per-region by the caller).
+ * Rounded stones in offset rows with dark mortar; tileable in both axes.
+ */
+let cobbleCache: THREE.CanvasTexture | null = null;
+export function generateCobbleTexture(): THREE.CanvasTexture {
+  if (cobbleCache) return cobbleCache;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size; canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#2e2c28'; // mortar
+  ctx.fillRect(0, 0, size, size);
+  const rows = 6;
+  const rh = size / rows;
+  for (let r = 0; r < rows; r++) {
+    const cols = 5;
+    const cw = size / cols;
+    const offset = r % 2 === 0 ? 0 : cw / 2;
+    for (let cIdx = -1; cIdx < cols + 1; cIdx++) {
+      const x = cIdx * cw + offset;
+      const y = r * rh;
+      const jitter = hash2D(r * 17 + cIdx * 31, 7) * 22 - 11;
+      const base = 118 + jitter;
+      const grad = ctx.createRadialGradient(
+        x + cw / 2, y + rh / 2, 4, x + cw / 2, y + rh / 2, cw * 0.62
+      );
+      grad.addColorStop(0, `rgb(${base + 34},${base + 30},${base + 22})`);
+      grad.addColorStop(0.75, `rgb(${base},${base - 4},${base - 10})`);
+      grad.addColorStop(1, `rgb(${base - 42},${base - 44},${base - 44})`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      // Rounded-rect stone (manual path: roundRect is not everywhere).
+      const rx = x + 3, ry = y + 3, rw = cw - 6, rht = rh - 6, rad = 12;
+      ctx.moveTo(rx + rad, ry);
+      ctx.lineTo(rx + rw - rad, ry); ctx.quadraticCurveTo(rx + rw, ry, rx + rw, ry + rad);
+      ctx.lineTo(rx + rw, ry + rht - rad); ctx.quadraticCurveTo(rx + rw, ry + rht, rx + rw - rad, ry + rht);
+      ctx.lineTo(rx + rad, ry + rht); ctx.quadraticCurveTo(rx, ry + rht, rx, ry + rht - rad);
+      ctx.lineTo(rx, ry + rad); ctx.quadraticCurveTo(rx, ry, rx + rad, ry);
+      ctx.closePath(); ctx.fill();
+      // Speckle wear.
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      for (let k = 0; k < 5; k++) {
+        ctx.fillRect(x + 6 + hash2D(k, r * 9 + cIdx) * (cw - 12),
+                     y + 5 + hash2D(r + k, cIdx * 3) * (rh - 10), 2, 2);
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  cobbleCache = tex;
+  return tex;
+}

@@ -1,12 +1,17 @@
 import fs from 'fs';
 import path from 'path';
 import {
+  BondHealState,
   BossState,
   ChestState,
   CollectibleState,
   CoopDoorState,
+  DifficultyId,
+  MarkerState,
   PlayerState,
-  ShrineState
+  PuzzleState,
+  ShrineState,
+  StoryState
 } from '../shared/types.js';
 
 export interface PersistedRoomData {
@@ -20,6 +25,12 @@ export interface PersistedRoomData {
   collectibles: CollectibleState[];
   coopDoors: CoopDoorState[];
   sharedLastShrineId: string;
+  // --- Gameplay v3 (all optional: pre-v3 saves load with defaults) ---
+  difficulty?: DifficultyId;
+  puzzles?: PuzzleState[];
+  bondHeal?: BondHealState;
+  story?: StoryState;
+  markers?: MarkerState[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
@@ -49,7 +60,15 @@ function isPlausibleRoom(v: unknown): v is PersistedRoomData {
     Array.isArray(v.shrines) &&
     Array.isArray(v.chests) &&
     Array.isArray(v.collectibles) &&
-    Array.isArray(v.coopDoors)
+    Array.isArray(v.coopDoors) &&
+    // v3 fields, when present, must be structurally sane; absence is fine.
+    (v.puzzles === undefined || Array.isArray(v.puzzles)) &&
+    (v.markers === undefined || Array.isArray(v.markers)) &&
+    (v.difficulty === undefined ||
+      v.difficulty === 'easy' ||
+      v.difficulty === 'normal' ||
+      v.difficulty === 'hard' ||
+      v.difficulty === 'nightmare')
   );
 }
 

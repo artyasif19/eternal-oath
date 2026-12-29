@@ -64,10 +64,12 @@ export function detectDeviceCapabilities(): { isMobile: boolean; isIOS: boolean;
   const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8;
   const cores = navigator.hardwareConcurrency ?? 8;
   return {
-    isMobile: false,
+    // Touch + small screen (tablet/emulator/hybrid) counts as mobile;
+    // previously this computed value was discarded and hardcoded false.
+    isMobile,
     isIOS: false,
     isAndroid: false,
-    tier: mem >= 8 && cores >= 6 ? 'high' : 'medium'
+    tier: isMobile ? 'low' : mem >= 8 && cores >= 6 ? 'high' : 'medium'
   };
 }
 
@@ -202,9 +204,9 @@ export function resolveGraphicsProfile(mode: GraphicsQualityMode): ResolvedGraph
     maxParticles: 170,
     vegetationDensity: 0.45,
     enemyDrawDistance: 80,
-    toneMappingExposure: 1.04,
+    toneMappingExposure: 1.14, // v3: Low spawn ground was muddy/dark
     envMapIntensity: 0.32,
-    fogDensityScale: 1.18,
+    fogDensityScale: 1.06,
     shadowCameraExtent: 40,
     anisotropy: 1,
     maxPointLights: 5,

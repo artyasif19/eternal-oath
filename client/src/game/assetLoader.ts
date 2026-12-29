@@ -585,7 +585,8 @@ class AssetManager {
       return toDirectClip(ret, outName);
     };
 
-    const clips: Partial<Record<AnimState, THREE.AnimationClip>> = {
+    // String-keyed so v3 states compile before/after the shared AnimState update.
+    const clips: Partial<Record<string, THREE.AnimationClip>> = {
       idle: fromQk('Idle_swordRight', 'idle') || fromQk('Idle', 'idle'),
       walk: fromQk('Walking', 'walk'),
       run: fromQk('Run', 'run'),
@@ -608,11 +609,20 @@ class AssetManager {
       reviving: fromKk('Interact', 'reviving'),
       emote_wave: fromKk('Cheer', 'emote_wave'),
       emote_sit: fromKk('Sit_Floor_Idle', 'emote_sit'),
-      emote_point: fromKk('Spellcast_Raise', 'emote_point')
+      emote_point: fromKk('Spellcast_Raise', 'emote_point'),
+      // v3 states: closest existing clips; procedural pose layer in
+      // characterMesh differentiates them (drink raise, flinch, riposte).
+      drink: fromKk('Interact', 'drink') || fromKk('Spellcast_Raise', 'drink'),
+      hurt: fromKk('Hit_B', 'hurt') || fromKk('Hit_A', 'hurt'),
+      parry_success: fromKk('Block_Attack', 'parry_success') || fromKk('Block_Hit', 'parry_success'),
+      boss_phase: fromKk('Spellcast_Raise', 'boss_phase') || fromKk('Cheer', 'boss_phase'),
+      emote_bow: fromKk('Interact', 'emote_bow'),
+      emote_cheer: fromKk('Cheer', 'emote_cheer')
     };
 
-    this.retargetCache.set(modelKey, clips);
-    return clips;
+    const typed = clips as Partial<Record<AnimState, THREE.AnimationClip>>;
+    this.retargetCache.set(modelKey, typed);
+    return typed;
   }
 }
 
