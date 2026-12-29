@@ -1,4 +1,1 @@
-# Cloudflare Pages SPA fallback: invite links are /?room=CODE (query string,
-# no extra path), but keep a catch-all so any stray path serves the game
-# shell instead of a 404. Existing static files take precedence over this.
-/* /index.html 200
+# SPA fallback handled by wrangler assets not_found_handling
