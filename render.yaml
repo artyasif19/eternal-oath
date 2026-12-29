@@ -4,7 +4,12 @@ services:
     runtime: node
     region: singapore
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    # Split hosting: Render runs only the API/Socket.IO server; the static
+    # client + models are served by Cloudflare Pages (docs/CLOUDFLARE_SPLIT.md).
+    # For same-origin fallback hosting use:
+    #   buildCommand: npm install --include=dev && npm run build
+    # and remove SERVE_STATIC below.
+    buildCommand: npm install --include=dev && npm run build:server
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -12,3 +17,9 @@ services:
         value: production
       - key: DISABLE_TUNNEL
         value: "1"
+      - key: SERVE_STATIC
+        value: "0"
+      # Set to the Cloudflare Pages origin after creating the Pages project,
+      # e.g. https://eternal-oath.pages.dev (comma-separate multiple origins).
+      - key: ALLOWED_ORIGINS
+        sync: false

@@ -1,4 +1,5 @@
 import { Socket } from 'socket.io-client';
+import { apiUrl } from '../serverConfig';
 import {
   ARMORS,
   BOOTS,
@@ -322,7 +323,7 @@ export class GameHUD {
   private async fetchNetworkInfo() {
     const load = async () => {
       try {
-        const res = await fetch('/api/network-info');
+        const res = await fetch(apiUrl('/api/network-info'));
         if (!res.ok) return;
         const data = (await res.json()) as {
           publicUrl: string | null;
@@ -350,11 +351,11 @@ export class GameHUD {
   }
 
   private getBestInviteUrl(): string {
-    if (this.publicUrl) return `${this.publicUrl}/?room=${this.roomCode}`;
     const origin = window.location.origin;
     if (!origin.includes('localhost') && !origin.includes('127.0.0.1')) {
       return `${origin}/?room=${this.roomCode}`;
     }
+    if (this.publicUrl) return `${this.publicUrl}/?room=${this.roomCode}`;
     if (this.lanUrls.length > 0) return `${this.lanUrls[0]}/?room=${this.roomCode}`;
     return `${origin}/?room=${this.roomCode}`;
   }
@@ -1306,7 +1307,7 @@ export class GameHUD {
       const originInvite = !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1')
         ? `${window.location.origin}/?room=${this.roomCode}`
         : null;
-      const internetInvite = publicInvite || originInvite;
+      const internetInvite = originInvite || publicInvite;
       const lanInvite = this.lanUrls.length > 0 ? `${this.lanUrls[0]}/?room=${this.roomCode}` : null;
 
       layer.innerHTML = `

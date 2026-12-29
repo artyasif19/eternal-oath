@@ -1,0 +1,17 @@
+# Cloudflare Pages configuration for the ETERNAL OATH static client.
+#
+# Dashboard Git integration (recommended): connect the GitHub repo in
+# Workers & Pages -> Create -> Pages -> Connect to Git, then use:
+#   Build command:        npm run build:client
+#   Build output directory: dist/client
+#   Environment variable: VITE_SERVER_URL=https://eternal-oath.onrender.com
+#
+# Or deploy a local build directly:
+#   VITE_SERVER_URL=https://eternal-oath.onrender.com npm run build:client
+#   npx wrangler pages deploy dist/client --project-name eternal-oath
+#
+# The Node/Socket.IO server does NOT run on Pages; it stays on Render.
+# See docs/CLOUDFLARE_SPLIT.md for the full split-hosting runbook.
+name = "eternal-oath"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "dist/client"

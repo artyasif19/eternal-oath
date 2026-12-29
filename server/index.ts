@@ -125,14 +125,60 @@ function clientIp(socket: Socket): string {
   return ip || 'unknown';
 }
 
+
+// --- CORS (split hosting: client on Cloudflare Pages, server on Render) ---
+// ALLOWED_ORIGINS: comma-separated exact browser origins, e.g.
+//   ALLOWED_ORIGINS=https://eternal-oath.pages.dev,https://play.example.com
+// Entries may also be wildcard-subdomain patterns like https://*.pages.dev.
+// By default any https://*.pages.dev origin is allowed so Pages production
+// and preview deployments work before the exact project URL is known; set
+// ALLOW_PAGES_DEV_ORIGINS=0 to require exact ALLOWED_ORIGINS entries only.
+// localhost / 127.0.0.1 on any port are always allowed for local dev.
+// Requests with no Origin header (same-origin, curl, health checks) pass.
+// No cookies are used anywhere, so credentials are never allowed/reflected.
+const ALLOWED_ORIGIN_PATTERNS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+const ALLOW_PAGES_DEV_ORIGINS = process.env.ALLOW_PAGES_DEV_ORIGINS !== '0';
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // same-origin / non-browser client
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (ALLOW_PAGES_DEV_ORIGINS && url.protocol === 'https:' && host.endsWith('.pages.dev')) {
+    return true;
+  }
+  for (const pattern of ALLOWED_ORIGIN_PATTERNS) {
+    if (pattern === origin || pattern === url.origin) return true;
+    // Wildcard subdomain pattern, e.g. https://*.pages.dev
+    const m = pattern.match(/^(https?):\/\/\*\.(.+)$/i);
+    if (m && url.protocol === `${m[1].toLowerCase()}:` && host.endsWith(`.${m[2].toLowerCase()}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: '*',
-    methods: ['GET', 'POST']
+    // Reflect only allowlisted origins; disallowed origins get no CORS
+    // headers and the browser blocks the connection. Same-origin and
+    // non-browser clients send no Origin and are unaffected.
+    origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
+    methods: ['GET', 'POST'],
+    credentials: false
   },
   // Game payloads are tiny; cap frame size well below the 1MB default.
   maxHttpBufferSize: 64 * 1024,
@@ -287,6 +333,25 @@ app.use((_req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   next();
 });
+// CORS for the HTTP API (Socket.IO has its own config above). Preflights
+// from disallowed origins are rejected; simple requests from disallowed
+// origins simply receive no Access-Control-Allow-Origin header.
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    // Deliberately no Access-Control-Allow-Credentials: no cookies are used.
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(origin && !isAllowedOrigin(origin) ? 403 : 204).end();
+    return;
+  }
+  next();
+});
 app.use('/api', (req, res, next) => {
   if (req.path === '/health') return next(); // platform health checks
   const ip = (req.ip || 'unknown').slice(0, 64);
@@ -353,12 +418,25 @@ app.get('/api/room/:code', (req, res) => {
   res.json({ exists: false, roomCode: code });
 });
 
-// Serve built Vite client in production
+// Serve built Vite client in same-origin mode. In split hosting
+// (SERVE_STATIC=0 on Render) the client/models live on Cloudflare Pages and
+// this server answers only /api + Socket.IO, so static bandwidth never
+// touches Render's free allowance. Unset/1 keeps the old fallback behaviour.
 const clientDist = path.resolve(process.cwd(), 'dist', 'client');
-if (fs.existsSync(clientDist)) {
+const serveStatic = process.env.SERVE_STATIC !== '0';
+if (serveStatic && fs.existsSync(clientDist)) {
   app.use(express.static(clientDist));
   app.get('*', (_req, res) => {
     res.sendFile(path.join(clientDist, 'index.html'));
+  });
+} else {
+  app.get('/', (_req, res) => {
+    res.json({
+      ok: true,
+      game: 'ETERNAL OATH',
+      mode: 'api-only (split hosting: client served from Cloudflare Pages)',
+      health: '/api/health'
+    });
   });
 }
 

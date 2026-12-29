@@ -25,6 +25,7 @@ import {
 import { createCharacterRig, equipRigGear, HumanoidRig, updateHumanoidAnimation } from '../game/characterMesh';
 import { GraphicsQualityMode, loadUserSettings, saveUserSettings } from '../game/graphicsSettings';
 import { soundEngine } from '../audio/soundEngine';
+import { apiUrl } from '../serverConfig';
 
 /**
  * Character appearance as extended by the premium-v2 coordination contract.
@@ -1247,7 +1248,7 @@ export class CharacterCreatorUI {
             ideas would really help me improve the game.</p>
          <p>Thank you for stopping by, and welcome to the world of ETERNAL OATH! ⚔️</p>
          <div class="welcome-link-row">
-           🔗 <a href="https://eternal-oath.onrender.com/" target="_blank" rel="noopener noreferrer">https://eternal-oath.onrender.com/</a>
+           🔗 <a href="${this.escapeHtml(window.location.origin)}/" target="_blank" rel="noopener noreferrer">${this.escapeHtml(window.location.origin)}/</a>
          </div>
          <button type="button" class="primary-btn" data-overlay-close>Enter</button>`
       );
@@ -1653,7 +1654,7 @@ export class CharacterCreatorUI {
 
   private async pollPublicLinkOnce(): Promise<boolean> {
     try {
-      const res = await fetch('/api/network-info');
+      const res = await fetch(apiUrl('/api/network-info'));
       if (!res.ok) return false;
       const data = (await res.json()) as { publicUrl: string | null; tunnelStatus: string };
       const el = this.root.querySelector<HTMLElement>('#lobby-public-info');

@@ -13,6 +13,7 @@ import {
 import { GameHUD } from './ui/GameHUD';
 import { soundEngine } from './audio/soundEngine';
 import './styles.css';
+import { SERVER_ORIGIN } from './serverConfig';
 
 const TOKEN_KEY = 'eternal_oath_player_token_v1';
 /**
@@ -86,8 +87,12 @@ function connectSocket(): Socket {
   if (activeSocket) {
     activeSocket.disconnect();
   }
-  const socket = io({
-    transports: ['websocket', 'polling']
+  // Split hosting: SERVER_ORIGIN points at the Render server while this
+  // page is served by Cloudflare Pages. Same-origin mode: '' -> page origin.
+  // No cookies are used, so credentials stay off cross-origin.
+  const socket = io(SERVER_ORIGIN || undefined, {
+    transports: ['websocket', 'polling'],
+    withCredentials: false
   });
   activeSocket = socket;
   return socket;

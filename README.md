@@ -113,3 +113,19 @@ honest gaps, and the delivery notes for verification results.
   unlicensed music files.
 - **Controls added**: Alt walk, G / Shift+LMB heavy, Z/X lock switch, wheel zoom
   (flick while locked = switch target), mobile SWAP weapon + hold-to-charge.
+
+---
+
+## Split Hosting: Cloudflare Pages + Render (recommended)
+
+The static client and ~55 MB of models are served by **Cloudflare Pages**
+(unmetered bandwidth); the Node/Socket.IO server stays on **Render**
+(Singapore) serving only `/api` + sockets, so Render's small free bandwidth
+allowance is no longer burned by game downloads.
+
+- Pages build: `npm run build:client`, output `dist/client`,
+  env `VITE_SERVER_URL=https://eternal-oath.onrender.com`
+- Render env: `ALLOWED_ORIGINS=https://<project>.pages.dev`, `SERVE_STATIC=0`
+- Same-origin hosting and local dev keep working with `VITE_SERVER_URL` unset.
+
+Full runbook: [`docs/CLOUDFLARE_SPLIT.md`](docs/CLOUDFLARE_SPLIT.md).
