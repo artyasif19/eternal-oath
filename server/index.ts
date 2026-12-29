@@ -153,7 +153,7 @@ function isAllowedOrigin(origin: string | undefined): boolean {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
   const host = url.hostname.toLowerCase();
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
-  if (ALLOW_PAGES_DEV_ORIGINS && url.protocol === 'https:' && host.endsWith('.pages.dev')) {
+  if (ALLOW_PAGES_DEV_ORIGINS && url.protocol === 'https:' && (host.endsWith('.pages.dev') || host.endsWith('.workers.dev'))) {
     return true;
   }
   for (const pattern of ALLOWED_ORIGIN_PATTERNS) {
